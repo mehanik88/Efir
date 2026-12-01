@@ -1,0 +1,355 @@
+package app.efir.iptv;
+
+import android.util.Xml;
+
+import org.xmlpull.v1.XmlPullParser;
+import org.xmlpull.v1.XmlPullParserException;
+
+import java.io.IOException;
+import java.io.InputStream;
+import java.text.Normalizer;
+import java.time.DateTimeException;
+import java.time.LocalDateTime;
+import java.time.ZoneOffset;
+import java.time.format.DateTimeFormatter;
+import java.time.format.ResolverStyle;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Comparator;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
+import java.util.function.BooleanSupplier;
+
+final class Guide {
+    private static final DateTimeFormatter XML_TIME = DateTimeFormatter.ofPattern("uuuuMMddHHmmss", Locale.ROOT)
+            .withResolverStyle(ResolverStyle.STRICT);
+    private static final long HOUR = 3_600_000L;
+    private static final int MAX_PROGRAMMES = 80_000;
+
+    static final class Programme {
+        final long start;
+        final long end;
+        final String title;
+        final Airing.Info info;
+
+        Programme(long start, long end, String title) {
+            this(start, end, title, Airing.describe(title, "", false, "", "", 0, "", "", 0, 0));
+        }
+
+        Programme(long start, long end, String title, Airing.Info info) {
+            this.start = start;
+            this.end = end;
+            this.title = title;
+            this.info = info;
+        }
+
+        boolean isOn(long time) { return start <= time && time < end; }
+    }
+
+    final Map<String, List<Programme>> schedules = new HashMap<>();
+
+    static String key(Playlist.Entry channel) {
+        return channel.guideKey;
+    }
+
+    List<Programme> schedule(Playlist.Entry channel) {
+        return schedules.getOrDefault(key(channel), Collections.emptyList());
+    }
+
+    Programme current(Playlist.Entry channel, long now) {
+        for (Programme programme : schedule(channel)) {
+            if (programme.isOn(now)) return programme;
+            if (programme.start > now) break;
+        }
+        return null;
+    }
+
+    boolean covers(List<Playlist.Entry> channels, long now) {
+        for (Playlist.Entry channel : channels) if (current(channel, now) == null) return false;
+        return true;
+    }
+
+    boolean lacksDetails(List<Playlist.Entry> channels, long now, boolean poster) {
+        for (Playlist.Entry channel : channels) {
+            for (Programme programme : schedule(channel)) {
+                if (programme.start > now + 8 * HOUR) break;
+                if (programme.end <= now || !(poster ? programme.info.poster : programme.info.description).isEmpty()) continue;
+                if (Airing.describe(channel, programme).kind != Airing.Kind.OTHER) return true;
+            }
+        }
+        return false;
+    }
+
+    void fillGaps(Guide fallback, long now) {
+        for (Map.Entry<String, List<Programme>> entry : fallback.schedules.entrySet()) {
+            List<Programme> existing = schedules.computeIfAbsent(entry.getKey(), unused -> new ArrayList<>());
+            List<Programme> missing = new ArrayList<>();
+            int cursor = 0;
+            long lastMissingEnd = Long.MIN_VALUE;
+            for (Programme programme : entry.getValue()) {
+                if (programme.end <= now - HOUR || programme.start < lastMissingEnd) continue;
+                while (cursor < existing.size() && existing.get(cursor).end <= programme.start) cursor++;
+                if (cursor < existing.size() && existing.get(cursor).start < programme.end) {
+                    for (int i = cursor; i < existing.size() && existing.get(i).start < programme.end; i++) {
+                        Programme earlier = existing.get(i);
+                        if (sameBroadcast(earlier, programme)) {
+                            existing.set(i, new Programme(earlier.start, earlier.end, earlier.title, earlier.info.fill(programme.info)));
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                missing.add(programme);
+                lastMissingEnd = programme.end;
+            }
+            existing.addAll(missing);
+            existing.sort(Comparator.comparingLong(p -> p.start));
+        }
+    }
+
+    private static boolean sameBroadcast(Programme first, Programme second) {
+        Airing.Info a = first.info, b = second.info;
+        return Math.abs(first.start - second.start) <= 8 * 60_000L
+                && Math.abs(first.end - second.end) <= 12 * 60_000L
+                && (a.year == 0 || b.year == 0 || a.year == b.year)
+                && (a.imdbId.isEmpty() || b.imdbId.isEmpty() || a.imdbId.equals(b.imdbId))
+                && (a.kpId.isEmpty() || b.kpId.isEmpty() || a.kpId.equals(b.kpId))
+                && (a.name.equalsIgnoreCase(b.name) || Airing.normalizedTitle(a.name).equals(Airing.normalizedTitle(b.name)));
+    }
+
+    static Guide read(InputStream input, List<Playlist.Entry> channels, long now)
+            throws IOException, XmlPullParserException {
+        return read(input, channels, now, "");
+    }
+
+    static Guide read(InputStream input, List<Playlist.Entry> channels, long now, String base)
+            throws IOException, XmlPullParserException {
+        return read(input, channels, now, base, true, () -> false);
+    }
+
+    static Guide read(InputStream input, List<Playlist.Entry> channels, long now, String base,
+                      boolean trustNumericIds, BooleanSupplier cancelled) throws IOException, XmlPullParserException {
+        Set<String> wantedIds = new HashSet<>();
+        Set<String> wantedNames = new HashSet<>(), wantedExactNames = new HashSet<>();
+        for (Playlist.Entry channel : channels) {
+            String id = Playlist.searchKey(channel.id);
+            if (trustedId(id, trustNumericIds)) wantedIds.add(id);
+            if (!channel.tvName.isEmpty()) wantedNames.add(normalizeName(channel.tvName));
+            wantedNames.add(normalizeName(channel.title));
+            wantedExactNames.add(Playlist.searchKey(channel.tvName));
+            wantedExactNames.add(Playlist.searchKey(channel.title));
+        }
+        wantedNames.remove("");
+        wantedExactNames.remove("");
+        Set<String> selected = new HashSet<>(wantedIds);
+        Map<String, String> aliases = new HashMap<>(), exactAliases = new HashMap<>();
+        Map<String, List<Programme>> data = new HashMap<>();
+        XmlPullParser parser = Xml.newPullParser();
+        if (parser.getFeature(XmlPullParser.FEATURE_PROCESS_DOCDECL)) {
+            parser.setFeature(XmlPullParser.FEATURE_PROCESS_DOCDECL, false);
+        }
+        parser.setInput(input, null);
+        if (parser.nextTag() != XmlPullParser.START_TAG || !parser.getName().equals("tv")) {
+            throw new IOException("Ожидался файл телепрограммы XMLTV.");
+        }
+        int accepted = 0, events = 0, channelLimit = 0;
+        for (int event = parser.next(); event != XmlPullParser.END_DOCUMENT; event = parser.next()) {
+            if ((++events & 2047) == 0 && cancelled.getAsBoolean()) throw new IOException("Загрузка отменена.");
+            if (event != XmlPullParser.START_TAG || parser.getDepth() != 2) continue;
+            if (parser.getName().equals("channel")) {
+                String id = attribute(parser, "id");
+                int depth = parser.getDepth();
+                while ((event = parser.next()) != XmlPullParser.END_DOCUMENT) {
+                    if (event == XmlPullParser.END_TAG && parser.getDepth() == depth) break;
+                    if (event != XmlPullParser.START_TAG || parser.getDepth() != depth + 1
+                            || !parser.getName().equals("display-name")) continue;
+                    String name = parser.nextText();
+                    if (id.isEmpty()) continue;
+                    addAlias(wantedExactNames, exactAliases, selected, Playlist.searchKey(name), id);
+                    addAlias(wantedNames, aliases, selected, normalizeName(name), id);
+                }
+            } else if (parser.getName().equals("programme")) {
+                String id = attribute(parser, "channel");
+                if (!selected.contains(id) || accepted >= MAX_PROGRAMMES) continue;
+                if (channelLimit == 0) channelLimit = Math.min(240, Math.max(2, MAX_PROGRAMMES / selected.size()));
+                long start = timestamp(parser.getAttributeValue(null, "start"));
+                long end = timestamp(parser.getAttributeValue(null, "stop"));
+                if (start == 0 || start > now + 48 * HOUR) continue;
+                long keepSince = channelLimit < 48 ? now : now - HOUR;
+                if (end == 0 ? start < now - 8 * HOUR : end <= start || end <= keepSince) continue;
+                List<Programme> schedule = data.computeIfAbsent(id, unused -> new ArrayList<>());
+                if (schedule.size() >= channelLimit) continue;
+                Programme programme = readProgramme(parser, start, end, now, base);
+                if (programme != null) {
+                    schedule.add(programme);
+                    accepted++;
+                }
+            }
+        }
+        for (List<Programme> schedule : data.values()) completeSchedule(schedule, now);
+        data.values().removeIf(List::isEmpty);
+        Guide guide = new Guide();
+        for (Playlist.Entry channel : channels) {
+            String id = Playlist.searchKey(channel.id);
+            List<Programme> match = trustedId(id, trustNumericIds) ? data.get(id) : null;
+            if (match == null) match = data.get(exactAliases.get(Playlist.searchKey(channel.tvName)));
+            if (match == null) match = data.get(exactAliases.get(Playlist.searchKey(channel.title)));
+            if (match == null) match = data.get(aliases.get(normalizeName(channel.tvName)));
+            if (match == null) match = data.get(aliases.get(normalizeName(channel.title)));
+            if (match != null) guide.schedules.put(key(channel), new ArrayList<>(match));
+        }
+        return guide;
+    }
+
+    private static boolean trustedId(String id, boolean trustNumericIds) {
+        return !id.isEmpty() && (trustNumericIds || !id.matches("[0-9]+"));
+    }
+
+    private static void addAlias(Set<String> wanted, Map<String, String> aliases, Set<String> selected, String name, String id) {
+        if (!wanted.contains(name)) return;
+        selected.add(id);
+        String old = aliases.putIfAbsent(name, id);
+        if (old != null && !old.equals(id)) aliases.put(name, "");
+    }
+
+    private static void completeSchedule(List<Programme> schedule, long now) {
+        schedule.sort(Comparator.comparingLong(p -> p.start));
+        int next = 0;
+        for (int i = 0; i < schedule.size(); i++) {
+            Programme programme = schedule.get(i);
+            if (programme.end != 0) continue;
+            next = Math.max(i + 1, next);
+            while (next < schedule.size() && schedule.get(next).start <= programme.start) next++;
+            if (next >= schedule.size()) continue;
+            long end = schedule.get(next).start;
+            if (end > now - HOUR) schedule.set(i, new Programme(programme.start, end, programme.title, programme.info));
+        }
+        schedule.removeIf(programme -> programme.end == 0);
+    }
+
+    private static Programme readProgramme(XmlPullParser parser, long start, long end, long now, String base)
+            throws IOException, XmlPullParserException {
+        String title = "", originalTitle = "", description = "", poster = "", imdbId = "", kpId = "";
+        StringBuilder categories = new StringBuilder();
+        String language = Locale.getDefault().getLanguage();
+        boolean episodic = false;
+        int year = 0;
+        double imdb = 0, kp = 0;
+        int depth = parser.getDepth();
+        for (int event; (event = parser.next()) != XmlPullParser.END_DOCUMENT; ) {
+            if (event == XmlPullParser.END_TAG && parser.getDepth() == depth) break;
+            if (event != XmlPullParser.START_TAG || parser.getDepth() != depth + 1) continue;
+            switch (parser.getName()) {
+                case "title": {
+                    String lang = parser.getAttributeValue(null, "lang");
+                    String text = clipped(parser.nextText().trim(), 350);
+                    if (!text.isEmpty() && (title.isEmpty() || language.equalsIgnoreCase(lang))) title = text;
+                    if (!text.isEmpty() && lang != null && (lang.equalsIgnoreCase("en") || lang.regionMatches(true, 0, "en-", 0, 3))) originalTitle = text;
+                    break;
+                }
+                case "desc": {
+                    if (start > now + 24 * HOUR) break;
+                    String lang = parser.getAttributeValue(null, "lang");
+                    String text = clipped(parser.nextText().trim(), 850);
+                    if (!text.isEmpty() && (description.isEmpty() || language.equalsIgnoreCase(lang))) description = text;
+                    break;
+                }
+                case "category":
+                    if (categories.length() < 350) categories.append(' ').append(clipped(parser.nextText(), 100));
+                    break;
+                case "original-title":
+                    originalTitle = clipped(parser.nextText().trim(), 150);
+                    break;
+                case "date":
+                case "year":
+                    if (year == 0) year = Airing.year(parser.nextText().trim());
+                    break;
+                case "icon":
+                    if (poster.isEmpty() && start <= now + 24 * HOUR) {
+                        poster = Playlist.resolve(base, parser.getAttributeValue(null, "src"));
+                    }
+                    break;
+                case "episode-num": {
+                    String system = attribute(parser, "system");
+                    String value = parser.nextText();
+                    if (system.contains("imdb")) imdbId = Airing.imdbId(value);
+                    else if (system.contains("kinopoisk") || system.contains("кинопоиск")) kpId = Airing.kpId(value);
+                    else if (system.equals("xmltv_ns") && value.matches("\\s*\\d+(/\\d+)?\\s*\\.\\s*\\d+.*")) episodic = true;
+                    break;
+                }
+                case "url": {
+                    String value = parser.nextText();
+                    if (imdbId.isEmpty() && value.contains("imdb.com/")) imdbId = Airing.imdbId(value);
+                    if (kpId.isEmpty() && value.contains("kinopoisk.ru/")) kpId = Airing.kpId(value);
+                    break;
+                }
+                case "star-rating":
+                case "rating": {
+                    String system = attribute(parser, "system");
+                    if (system.contains("imdb")) imdb = readRating(parser);
+                    else if (system.contains("kinopoisk") || system.contains("кинопоиск") || system.equals("kp")) kp = readRating(parser);
+                    break;
+                }
+                default:
+                    break;
+            }
+        }
+        if (title.isEmpty()) return null;
+        Airing.Info info = Airing.describe(title, categories.toString(), episodic, description, poster, year, imdbId, kpId, imdb, kp);
+        if (!originalTitle.isEmpty() && info.kind != Airing.Kind.OTHER) {
+            String translated = Airing.describe(originalTitle, categories.toString(), episodic, "", "", 0, "", "", 0, 0).name;
+            info = info.withOriginalTitle(translated);
+        }
+        return new Programme(start, end, title, info);
+    }
+
+    private static double readRating(XmlPullParser parser) throws IOException, XmlPullParserException {
+        int depth = parser.getDepth();
+        double value = 0;
+        for (int event; (event = parser.next()) != XmlPullParser.END_DOCUMENT; ) {
+            if (event == XmlPullParser.END_TAG && parser.getDepth() == depth) break;
+            if (event == XmlPullParser.START_TAG && parser.getDepth() == depth + 1 && parser.getName().equals("value")) {
+                value = Airing.rating(parser.nextText());
+            }
+        }
+        return value;
+    }
+
+    private static String clipped(String value, int limit) {
+        return value.length() > limit ? value.substring(0, limit) : value;
+    }
+
+    private static String attribute(XmlPullParser parser, String name) {
+        String value = parser.getAttributeValue(null, name);
+        return value == null ? "" : Playlist.searchKey(value);
+    }
+
+    private static String normalizeName(String input) {
+        String normalized = Normalizer.normalize(Playlist.searchKey(input), Normalizer.Form.NFKC);
+        return normalized.replaceFirst("(?:[\\s_-]+(?:fhd|uhd|hd|sd|4k))+$", "")
+                .replaceAll("[−–](?=\\s*\\d)", "-").replaceAll("[-](?!\\s*\\d)", "")
+                .replaceAll("[^\\p{L}\\p{N}+-]", "");
+    }
+
+    private static long timestamp(String value) {
+        if (value == null || value.length() < 12) return 0;
+        try {
+            String input = value.trim();
+            int separator = 0;
+            while (separator < input.length() && Character.isDigit(input.charAt(separator))) separator++;
+            String digits = input.substring(0, separator);
+            if (digits.length() == 12) digits += "00";
+            if (digits.length() != 14) return 0;
+            String timezone = input.substring(separator).trim();
+            ZoneOffset offset = timezone.isEmpty() || timezone.equalsIgnoreCase("UTC") || timezone.equalsIgnoreCase("GMT")
+                    ? ZoneOffset.UTC : ZoneOffset.of(timezone);
+            return LocalDateTime.parse(digits, XML_TIME).toInstant(offset).toEpochMilli();
+        } catch (DateTimeException | IndexOutOfBoundsException ignored) {
+            return 0;
+        }
+    }
+}

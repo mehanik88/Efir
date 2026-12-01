@@ -1,0 +1,1839 @@
+package app.efir.iptv;
+
+import android.app.Activity;
+import android.app.AlertDialog;
+import android.content.Intent;
+import android.content.res.ColorStateList;
+import android.content.pm.PackageManager;
+import android.content.res.Configuration;
+import android.database.Cursor;
+import android.graphics.Color;
+import android.graphics.Insets;
+import android.graphics.drawable.ClipDrawable;
+import android.graphics.drawable.Drawable;
+import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.LayerDrawable;
+import android.net.Uri;
+import android.os.Build;
+import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
+import android.provider.OpenableColumns;
+import android.text.Editable;
+import android.text.InputType;
+import android.text.TextUtils;
+import android.text.TextWatcher;
+import android.view.Gravity;
+import android.view.View;
+import android.view.ViewGroup;
+import android.view.WindowInsets;
+import android.view.inputmethod.EditorInfo;
+import android.view.inputmethod.InputMethodManager;
+import android.widget.EditText;
+import android.widget.FrameLayout;
+import android.widget.HorizontalScrollView;
+import android.widget.ImageView;
+import android.widget.LinearLayout;
+import android.widget.ProgressBar;
+import android.widget.ScrollView;
+import android.widget.Switch;
+import android.widget.TextView;
+import android.widget.Toast;
+
+import androidx.recyclerview.widget.DiffUtil;
+import androidx.recyclerview.widget.GridLayoutManager;
+import androidx.recyclerview.widget.ListAdapter;
+import androidx.recyclerview.widget.RecyclerView;
+
+import java.io.IOException;
+import java.net.SocketTimeoutException;
+import java.net.UnknownHostException;
+import java.time.Instant;
+import java.time.ZoneId;
+import java.time.format.DateTimeFormatter;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+
+import static app.efir.iptv.Ui.*;
+
+public final class MainActivity extends Activity {
+    private static final int WATCH = 0, LIVE = 1, SOURCES = 2;
+    private static final int FILE_PICKER = 40;
+    private static final int PAGE_SIZE = 30;
+    private static final long PLAYLIST_RETRY_AGE = 4 * 3_600_000L;
+    private static final long PLAYLIST_AGE = 12 * 3_600_000L;
+    private static final long DISPLAY_REFRESH = 30_000L;
+    private static final Locale RU = new Locale("ru", "RU");
+    static final DateTimeFormatter CLOCK = DateTimeFormatter.ofPattern("HH:mm", RU);
+    private static final DateTimeFormatter DATE = DateTimeFormatter.ofPattern("EEEE, d MMMM", RU);
+    static final DateTimeFormatter UPDATED = DateTimeFormatter.ofPattern("d MMM, HH:mm", RU);
+    static final DateTimeFormatter SHORT_DATE = DateTimeFormatter.ofPattern("d MMM", RU);
+    private static final String[] TAB_NAMES = {"Что посмотреть", "Сейчас", "Источники"};
+    private static final String[] TAB_ICONS = {"spark", "live", "sources"};
+    private static final String[] THEME_KEYS = {"day", "night", "system"};
+    private static final String[] THEME_NAMES = {"Дневная", "Ночная", "Как в системе"};
+    private final ExecutorService catalogWorker = Executors.newSingleThreadExecutor();
+    private final ExecutorService guideWorker = Executors.newSingleThreadExecutor();
+    private final Handler handler = new Handler(Looper.getMainLooper());
+    private Posters posters;
+    private final Runnable metadataRefresh = this::refreshMetadata;
+    private boolean metadataRefreshQueued;
+    private Airing.Entry openBroadcast;
+    private Runnable refreshBroadcastRatings;
+    private Runnable refreshGuideProgramme;
+    private final Runnable ticker = new Runnable() {
+        @Override public void run() {
+            if (guideRefreshDue()) startGuide(true);
+            else if (catalog != null && showingGuide()) queueMetadataRefresh();
+            handler.postDelayed(this, DISPLAY_REFRESH);
+        }
+    };
+
+    private Store store;
+    private FilmCatalog filmCatalog;
+    private Store.Catalog catalog;
+    private Store.Source savedSource;
+    private Guide guide = new Guide();
+    private List<Show> movies = new ArrayList<>(), series = new ArrayList<>();
+    private long guideCheckedAt;
+    private volatile int guideGeneration;
+    private boolean guideWorking, catalogWorking, searching, visible, playlistMode, sideNav, television, inlineWatchControls;
+    private int tab, watchFilter, limit = PAGE_SIZE, gridColumns = 1;
+    private Airing.Sort timeOrder, ratingSource;
+    private Store.GuideRefresh guideRefresh;
+    private Guide airingGuide;
+    private Playlist airingPlaylist;
+    private long airingPeriod = -1;
+    private List<Airing.Entry> airingEntries = new ArrayList<>();
+    private LiveBrowser liveBrowser;
+    private Playlist groupedPlaylist;
+    private List<LiveBrowser.Group> liveGroups = new ArrayList<>();
+    private String liveGroup, liveChannel;
+    private boolean landscape;
+    private String query = "", sourceError = "";
+    private LinearLayout shell, page, toolbar, content, scrollContent, guideHeader, nav;
+    private ScrollView scroll;
+    private RecyclerView guideList;
+    private GridLayoutManager guideLayout;
+    private GuideCards guideCards;
+    private List<GuideItem> guideItems;
+    private EditText searchField;
+    private long lastAutomaticRefresh;
+
+    private static final class Show {
+        final String title;
+        final Playlist.Entry lead;
+        final List<Playlist.Entry> entries = new ArrayList<>();
+
+        Show(Playlist.Entry lead) {
+            this.lead = lead;
+            this.title = lead.kind == Playlist.Kind.SERIES ? lead.seriesTitle : lead.title;
+        }
+
+        boolean matches(String filter) {
+            for (Playlist.Entry entry : entries) if (entry.searchText.contains(filter)) return true;
+            return false;
+        }
+    }
+
+    @Override public void onCreate(Bundle state) {
+        store = new Store(this);
+        Ui.applyTheme(this, store.theme());
+        super.onCreate(state);
+        television = getPackageManager().hasSystemFeature(PackageManager.FEATURE_LEANBACK);
+        timeOrder = Airing.Sort.values()[Math.max(0, Math.min(2, store.airingTimeOrder()))];
+        ratingSource = store.airingRatingSource() == Airing.Sort.KINOPOISK.ordinal() ? Airing.Sort.KINOPOISK : Airing.Sort.IMDB;
+        guideRefresh = store.guideRefresh();
+        posters = new Posters(this);
+        filmCatalog = new FilmCatalog(this, () -> {
+            if (visible && refreshGuideProgramme != null) refreshGuideProgramme.run();
+            if (tab == WATCH && !playlistMode) queueMetadataRefresh();
+        });
+        if (state != null) {
+            tab = state.getInt("tab");
+            watchFilter = state.getInt("filter");
+            searching = state.getBoolean("searching");
+            query = state.getString("query", "");
+            playlistMode = state.getBoolean("playlistMode");
+            liveGroup = state.getString("liveGroup");
+            liveChannel = state.getString("liveChannel");
+        }
+        FrameLayout root = new FrameLayout(this);
+        root.setBackgroundColor(color(this, BG));
+        shell = column(this);
+        root.addView(shell, new FrameLayout.LayoutParams(MATCH, MATCH));
+        page = column(this);
+        toolbar = row(this);
+        padding(toolbar, 20, 6, 20, 6);
+        page.addView(toolbar, MATCH, dp(this, 60));
+        scroll = new ScrollView(this);
+        scroll.setFillViewport(false);
+        scroll.setVerticalScrollBarEnabled(false);
+        scroll.setClipToPadding(false);
+        page.addView(scroll, new LinearLayout.LayoutParams(MATCH, 0, 1));
+        scrollContent = column(this);
+        scroll.addView(scrollContent, new ScrollView.LayoutParams(MATCH, WRAP));
+        content = scrollContent;
+        guideHeader = column(this);
+        guideList = new RecyclerView(this);
+        guideList.setClipToPadding(false);
+        guideList.setItemAnimator(null);
+        guideLayout = new GridLayoutManager(this, 1);
+        guideLayout.setSpanSizeLookup(new GridLayoutManager.SpanSizeLookup() {
+            @Override public int getSpanSize(int position) { return position == 0 ? gridColumns : 1; }
+        });
+        guideList.setLayoutManager(guideLayout);
+        guideCards = new GuideCards();
+        guideList.setAdapter(guideCards);
+        guideList.addOnScrollListener(new RecyclerView.OnScrollListener() {
+            @Override public void onScrolled(RecyclerView list, int dx, int dy) {
+                if (dy != 0 && tab == WATCH && !playlistMode) queueMetadataRefresh();
+            }
+        });
+        page.addView(guideList, new LinearLayout.LayoutParams(MATCH, 0, 1));
+        liveBrowser = new LiveBrowser(this, this::selectLiveGroup, channel -> {
+            liveChannel = LiveBrowser.channelKey(channel);
+            render(true);
+        }, this::play, this::showGuideProgramme, () -> startGuide(true));
+        View browser = liveBrowser.view();
+        browser.setVisibility(View.GONE);
+        page.addView(browser, new LinearLayout.LayoutParams(MATCH, 0, 1));
+        nav = row(this);
+        nav.setBackgroundColor(color(this, NAV));
+        arrange(getResources().getConfiguration());
+        root.setOnApplyWindowInsetsListener((view, insets) -> {
+            if (Build.VERSION.SDK_INT >= 30) {
+                Insets edges = insets.getInsets(WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
+                int bottom = Math.max(edges.bottom, insets.getInsets(WindowInsets.Type.ime()).bottom);
+                view.setPadding(edges.left, edges.top, edges.right, bottom);
+            } else {
+                view.setPadding(insets.getSystemWindowInsetLeft(), insets.getSystemWindowInsetTop(),
+                        insets.getSystemWindowInsetRight(), insets.getSystemWindowInsetBottom());
+            }
+            return insets;
+        });
+        setContentView(root);
+        Ui.updateSystemBars(this);
+        renderBar();
+        renderNav();
+        savedSource = store.source();
+        if (savedSource != null) restoreCatalog(savedSource);
+        render(false);
+        if (television && !searching) nav.post(() -> {
+            View active = nav.findViewWithTag("tab-" + tab);
+            if (active != null) active.requestFocus();
+        });
+    }
+
+    private void arrange(Configuration configuration) {
+        landscape = configuration.orientation == Configuration.ORIENTATION_LANDSCAPE;
+        int width = configuration.screenWidthDp;
+        sideNav = tab != LIVE && landscape && width >= 480;
+        int usableWidth = width - (sideNav ? 132 : 0);
+        gridColumns = usableWidth >= 1000 ? 3 : usableWidth >= 580 ? 2 : 1;
+        inlineWatchControls = sideNav && usableWidth >= 450;
+        shell.removeAllViews();
+        shell.setOrientation(sideNav ? LinearLayout.HORIZONTAL : LinearLayout.VERTICAL);
+        nav.setOrientation(sideNav ? LinearLayout.VERTICAL : LinearLayout.HORIZONTAL);
+        nav.setGravity(sideNav ? Gravity.TOP | Gravity.CENTER_HORIZONTAL : Gravity.CENTER_VERTICAL);
+        int horizontal = television ? 26 : 20;
+        toolbar.setLayoutParams(new LinearLayout.LayoutParams(MATCH, dp(this, landscape ? 52 : 60)));
+        padding(toolbar, horizontal, landscape ? 3 : 6, horizontal, landscape ? 3 : 6);
+        padding(scrollContent, horizontal, sideNav ? 8 : 15, horizontal, 28);
+        padding(guideHeader, 0, sideNav ? 8 : 15, 0, 0);
+        padding(guideList, horizontal - 5, 0, horizontal - 5, 28);
+        guideLayout.setSpanCount(gridColumns);
+        if (sideNav) {
+            shell.addView(nav, dp(this, 132), MATCH);
+            shell.addView(page, new LinearLayout.LayoutParams(0, MATCH, 1));
+        } else {
+            shell.addView(page, new LinearLayout.LayoutParams(MATCH, 0, 1));
+            shell.addView(nav, MATCH, dp(this, landscape ? 51 : 70));
+        }
+    }
+
+    private boolean showingGuide() { return tab == LIVE || tab == WATCH && !playlistMode; }
+
+    private boolean guideRefreshDue() {
+        return catalog != null && !catalog.playlist.channels.isEmpty() && !guideWorking
+                && guideRefresh.due(guideCheckedAt, System.currentTimeMillis());
+    }
+
+    private void queueMetadataRefresh() {
+        if (!visible || metadataRefreshQueued) return;
+        metadataRefreshQueued = true;
+        handler.postDelayed(metadataRefresh, 350);
+    }
+
+    private void refreshMetadata() {
+        metadataRefreshQueued = false;
+        if (!visible || !showingGuide()) return;
+        if (guideList.isShown() && guideList.getScrollState() != RecyclerView.SCROLL_STATE_IDLE) {
+            queueMetadataRefresh();
+            return;
+        }
+        render(true);
+        if (refreshBroadcastRatings != null) refreshBroadcastRatings.run();
+    }
+
+    @Override protected void onResume() {
+        super.onResume();
+        visible = true;
+        if (catalog != null) {
+            autoRefresh();
+            if (guideRefreshDue()) startGuide(true);
+            else if (showingGuide()) render(true);
+        }
+        handler.postDelayed(ticker, DISPLAY_REFRESH);
+    }
+
+    @Override protected void onPause() {
+        visible = false;
+        handler.removeCallbacks(ticker);
+        super.onPause();
+    }
+
+    @Override protected void onSaveInstanceState(Bundle state) {
+        state.putInt("tab", tab);
+        state.putInt("filter", watchFilter);
+        state.putBoolean("searching", searching);
+        state.putString("query", query);
+        state.putBoolean("playlistMode", playlistMode);
+        state.putString("liveGroup", liveGroup);
+        state.putString("liveChannel", liveChannel);
+        super.onSaveInstanceState(state);
+    }
+
+    @Override public void onConfigurationChanged(Configuration configuration) {
+        super.onConfigurationChanged(configuration);
+        arrange(configuration);
+        renderNav();
+        render(true);
+    }
+
+    @Override protected void onDestroy() {
+        guideGeneration++;
+        handler.removeCallbacksAndMessages(null);
+        catalogWorker.shutdownNow();
+        guideWorker.shutdownNow();
+        posters.close();
+        filmCatalog.close();
+        super.onDestroy();
+    }
+
+    @Override public void onBackPressed() {
+        if (searching) closeSearch();
+        else if (tab != WATCH) selectTab(WATCH);
+        else if (watchFilter != 0) setFilter(0);
+        else if (playlistMode) setWatchMode(false);
+        else super.onBackPressed();
+    }
+
+    private void restoreCatalog(Store.Source source) {
+        catalogWorking = true;
+        runCatalog(() -> store.readCatalog(source), true, false);
+    }
+
+    private interface LoadCatalog { Store.Catalog load() throws IOException; }
+
+    private void runCatalog(LoadCatalog operation, boolean restore, boolean refresh) {
+        catalogWorker.execute(() -> {
+            try {
+                Store.Catalog loaded = operation.load();
+                Store.SavedGuide cached = restore ? store.readGuide(loaded.source) : null;
+                runOnUiThread(() -> {
+                    if (isDestroyed()) return;
+                    boolean same = savedSource != null && savedSource.id.equals(loaded.source.id);
+                    catalogWorking = false;
+                    catalog = loaded;
+                    savedSource = loaded.source;
+                    sourceError = "";
+                    indexTitles(loaded.playlist);
+                    if (cached != null) {
+                        guide = cached.guide;
+                        guideCheckedAt = cached.checkedAt;
+                    } else if (!same) {
+                        guide = new Guide();
+                        guideCheckedAt = 0;
+                    }
+                    render(refresh || restore);
+                    if ((!restore && !same) || (visible && guideRefreshDue())) startGuide(true);
+                    if (restore && visible) autoRefresh();
+                });
+            } catch (IOException | SecurityException error) {
+                runOnUiThread(() -> {
+                    if (isDestroyed()) return;
+                    catalogWorking = false;
+                    sourceError = describe(error);
+                    render(true);
+                    Toast.makeText(this, sourceError, Toast.LENGTH_LONG).show();
+                });
+            }
+        });
+    }
+
+    private void indexTitles(Playlist playlist) {
+        movies = new ArrayList<>();
+        for (Playlist.Entry item : playlist.movies) {
+            Show film = new Show(item);
+            film.entries.add(item);
+            movies.add(film);
+        }
+        Map<String, Show> titles = new LinkedHashMap<>();
+        for (Playlist.Entry item : playlist.series) {
+            titles.computeIfAbsent(Playlist.searchKey(item.seriesTitle), unused -> new Show(item)).entries.add(item);
+        }
+        series = new ArrayList<>(titles.values());
+        for (Show show : series) {
+            show.entries.sort(Comparator.comparingInt((Playlist.Entry item) -> item.season).thenComparingInt(item -> item.episode));
+        }
+    }
+
+    private void autoRefresh() {
+        long now = System.currentTimeMillis();
+        if (savedSource != null && savedSource.isRemote() && !catalogWorking
+                && savedSource.updatedAt + PLAYLIST_AGE <= now && lastAutomaticRefresh + PLAYLIST_RETRY_AGE <= now) {
+            lastAutomaticRefresh = now;
+            fetchPlaylist(savedSource.address, true);
+        }
+    }
+
+    private void fetchPlaylist(String address, boolean refresh) {
+        if (catalogWorking) return;
+        Store.Source previous = savedSource;
+        catalogWorking = true;
+        sourceError = "";
+        render(true);
+        runCatalog(() -> store.fetch(address, previous), false, refresh);
+    }
+
+    private void startGuide(boolean keepCached) {
+        int generation = ++guideGeneration;
+        if (!keepCached) guide = new Guide();
+        if (catalog == null || catalog.playlist.channels.isEmpty()) {
+            guideWorking = false;
+            return;
+        }
+        guideWorking = true;
+        Store.Catalog active = catalog;
+        Guide cached = guide;
+        String manual = store.manualGuide();
+        boolean publicSources = store.findPublicGuide();
+        long now = System.currentTimeMillis();
+        if (showingGuide()) queueMetadataRefresh();
+        else if (tab == SOURCES) render(true);
+        guideWorker.execute(() -> {
+            if (generation != guideGeneration) return;
+            Guide result = store.findGuide(active, manual, publicSources, now, () -> generation != guideGeneration);
+            result.fillGaps(cached, now);
+            if (generation != guideGeneration) return;
+            store.saveGuide(active.source, result, now);
+            runOnUiThread(() -> {
+                if (isDestroyed() || generation != guideGeneration) return;
+                guide = result;
+                guideCheckedAt = now;
+                guideWorking = false;
+                if (showingGuide()) queueMetadataRefresh();
+                else if (tab == SOURCES) render(true);
+            });
+        });
+    }
+
+    private void selectTab(int next) {
+        if (next == tab && !searching) return;
+        hideKeyboard();
+        boolean liveLayoutChanged = landscape && (tab == LIVE || next == LIVE);
+        boolean restoreNavFocus = nav.hasFocus() && !nav.isInTouchMode();
+        tab = next;
+        searching = false;
+        query = "";
+        limit = PAGE_SIZE;
+        if (liveLayoutChanged) arrange(getResources().getConfiguration());
+        renderBar();
+        renderNav();
+        render(false);
+        if (restoreNavFocus) {
+            View active = nav.findViewWithTag("tab-" + tab);
+            if (active != null) active.requestFocus();
+        }
+    }
+
+    private void setFilter(int next) {
+        watchFilter = next;
+        limit = PAGE_SIZE;
+        render(false);
+    }
+
+    private void renderBar() {
+        toolbar.removeAllViews();
+        searchField = null;
+        if (searching && tab != SOURCES) {
+            toolbar.addView(iconButton("back", "Закрыть поиск", this::closeSearch), dp(this, 44), dp(this, 44));
+            gap(toolbar, 8);
+            searchField = field(tab == LIVE ? "Поиск канала или передачи" : "Поиск фильма или сериала");
+            searchField.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_CAP_SENTENCES);
+            searchField.setText(query);
+            searchField.setImeOptions(EditorInfo.IME_ACTION_SEARCH);
+            searchField.setOnEditorActionListener((view, action, event) -> {
+                if (action == EditorInfo.IME_ACTION_SEARCH) { hideKeyboard(); return true; }
+                return false;
+            });
+            searchField.addTextChangedListener(new TextWatcher() {
+                @Override public void beforeTextChanged(CharSequence value, int start, int count, int after) { }
+                @Override public void onTextChanged(CharSequence value, int start, int before, int count) {
+                    query = value.toString();
+                    limit = PAGE_SIZE;
+                    render(false);
+                }
+                @Override public void afterTextChanged(Editable value) { }
+            });
+            toolbar.addView(searchField, new LinearLayout.LayoutParams(0, dp(this, 44), 1));
+            return;
+        }
+        ImageView logo = new ImageView(this);
+        logo.setImageResource(app.efir.iptv.R.drawable.ic_launcher);
+        logo.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        toolbar.addView(logo, dp(this, 37), dp(this, 37));
+        gap(toolbar, 8);
+        TextView wordmark = text(this, "Эфир", 23, WHITE, 700);
+        toolbar.addView(wordmark, new LinearLayout.LayoutParams(0, WRAP, 1));
+        if (tab != SOURCES) {
+            toolbar.addView(iconButton("search", "Поиск", this::openSearch), dp(this, 46), dp(this, 46));
+            gap(toolbar, 8);
+        }
+        toolbar.addView(iconButton("theme", "Оформление", this::showThemes), dp(this, 46), dp(this, 46));
+    }
+
+    private void renderNav() {
+        boolean restoreFocus = nav.hasFocus() && !nav.isInTouchMode();
+        nav.removeAllViews();
+        padding(nav, sideNav ? 8 : 13, sideNav ? 16 : landscape ? 3 : 7, sideNav ? 8 : 13, landscape && !sideNav ? 3 : 6);
+        for (int i = 0; i < TAB_NAMES.length; i++) {
+            int selected = i;
+            if (i > 0) gap(nav, sideNav ? 8 : 5);
+            boolean horizontal = landscape && !sideNav;
+            LinearLayout button = horizontal ? row(this) : column(this);
+            button.setGravity(Gravity.CENTER);
+            int color = i == tab ? MINT : SECONDARY;
+            button.addView(new Ui.Icon(this, TAB_ICONS[i], color, 21), dp(this, 25), dp(this, 24));
+            gap(button, horizontal ? 7 : 4);
+            button.addView(text(this, TAB_NAMES[i], sideNav || horizontal ? 13 : 11, color, 500), WRAP, WRAP);
+            click(button, i == tab ? MINT_PANEL : NAV, 17, 0, () -> selectTab(selected));
+            button.setSelected(i == tab);
+            button.setTag("tab-" + i);
+            if (sideNav) nav.addView(button, MATCH, dp(this, 66));
+            else nav.addView(button, new LinearLayout.LayoutParams(0, MATCH, 1));
+            if (i == tab && restoreFocus) button.requestFocus();
+        }
+    }
+
+    private void openSearch() {
+        searching = true;
+        renderBar();
+        render(false);
+        searchField.requestFocus();
+        searchField.post(() -> getSystemService(InputMethodManager.class).showSoftInput(searchField, InputMethodManager.SHOW_IMPLICIT));
+    }
+
+    private void closeSearch() {
+        hideKeyboard();
+        searching = false;
+        query = "";
+        limit = PAGE_SIZE;
+        renderBar();
+        render(false);
+    }
+
+    private void hideKeyboard() {
+        if (searchField != null) getSystemService(InputMethodManager.class).hideSoftInputFromWindow(searchField.getWindowToken(), 0);
+    }
+
+    private void render(boolean preservePosition) {
+        boolean browser = landscape && tab == LIVE && catalog != null && !catalog.playlist.channels.isEmpty();
+        boolean cards = !browser && catalog != null && showingGuide();
+        liveBrowser.view().setVisibility(browser ? View.VISIBLE : View.GONE);
+        guideList.setVisibility(cards ? View.VISIBLE : View.GONE);
+        scroll.setVisibility(browser || cards ? View.GONE : View.VISIBLE);
+        if (browser) {
+            renderLiveBrowser();
+            return;
+        }
+        int position = preservePosition ? scroll.getScrollY() : 0;
+        content = cards ? guideHeader : scrollContent;
+        View previous = content.findFocus();
+        Object focusTag = previous != null && !previous.isInTouchMode() ? previous.getTag() : null;
+        content.removeAllViews();
+        if (cards) {
+            guideItems = new ArrayList<>();
+            guideItems.add(GuideItem.HEADER);
+        }
+        switch (tab) {
+            case WATCH: renderWatch(preservePosition); break;
+            case LIVE: renderLive(); break;
+            default: renderSources();
+        }
+        if (cards) {
+            guideCards.submitList(guideItems, preservePosition ? null : () -> guideList.scrollToPosition(0));
+            guideItems = null;
+        }
+        LinearLayout rendered = content;
+        rendered.post(() -> {
+            if (content != rendered) return;
+            if (!cards) scroll.scrollTo(0, position);
+            if (focusTag == null) return;
+            View next = rendered.findViewWithTag(focusTag);
+            if (next != null) next.requestFocus();
+            else if (getCurrentFocus() == null) {
+                View activeTab = nav.findViewWithTag("tab-" + tab);
+                if (activeTab != null) activeTab.requestFocus();
+            }
+        });
+    }
+
+    private void title(String name, String description) {
+        content.addView(text(this, name, sideNav ? 28 : 32, WHITE, 700), MATCH, WRAP);
+        if (!description.isEmpty()) {
+            gap(content, sideNav ? 5 : 7);
+            content.addView(text(this, description, 14, SECONDARY, 400), MATCH, WRAP);
+        }
+        gap(content, sideNav ? 12 : 21);
+    }
+
+    private void renderWatch(boolean preservePosition) {
+        String description = playlistMode ? "Фильмы и сериалы из плейлиста" : "Фильмы и сериалы, которые сейчас идут по каналам";
+        if (inlineWatchControls && !playlistMode) description = timeOrder.label + " · " + ratingName(ratingSource);
+        title("Что посмотреть", description);
+        if (catalog == null) {
+            if (catalogWorking) empty("sources", "Загружаем плейлист", "Скоро здесь появится телепрограмма.", null, null);
+            else hero(null);
+            return;
+        }
+        boolean hasPlaylistVideos = !movies.isEmpty() || !series.isEmpty();
+        if (inlineWatchControls) {
+            LinearLayout controls = row(this);
+            addWatchFilters(controls, 42);
+            if (!playlistMode) {
+                gap(controls, 8);
+                controls.addView(sortIcon(false), dp(this, 42), dp(this, 42));
+                gap(controls, 5);
+                controls.addView(sortIcon(true), dp(this, 42), dp(this, 42));
+            }
+            if (hasPlaylistVideos) {
+                gap(controls, 8);
+                View mode = filterChip(playlistMode ? "В эфире" : "Из M3U", false, () -> setWatchMode(!playlistMode));
+                controls.addView(mode, dp(this, 88), dp(this, 42));
+            }
+            content.addView(controls, MATCH, WRAP);
+            gap(content, 12);
+        } else {
+            if (hasPlaylistVideos) renderWatchModes();
+            LinearLayout filters = row(this);
+            addWatchFilters(filters, 44);
+            content.addView(filters, MATCH, WRAP);
+            gap(content, 13);
+        }
+        String term = Playlist.searchKey(query);
+        if (playlistMode) renderWatchItems(term);
+        else renderAiring(term, preservePosition);
+    }
+
+    private void renderWatchModes() {
+        LinearLayout modes = row(this);
+        modes.addView(filterChip("В эфире", !playlistMode, () -> setWatchMode(false)),
+                new LinearLayout.LayoutParams(0, dp(this, 44), 1));
+        gap(modes, 8);
+        modes.addView(filterChip("Из M3U", playlistMode, () -> setWatchMode(true)),
+                new LinearLayout.LayoutParams(0, dp(this, 44), 1));
+        content.addView(modes, MATCH, WRAP);
+        gap(content, 10);
+    }
+
+    private void setWatchMode(boolean playlist) {
+        if (playlistMode == playlist) return;
+        playlistMode = playlist;
+        watchFilter = 0;
+        limit = PAGE_SIZE;
+        render(false);
+    }
+
+    private TextView filterChip(String label, boolean selected, Runnable action) {
+        TextView filter = text(this, label, 14, selected ? MINT : SECONDARY, 500);
+        filter.setGravity(Gravity.CENTER);
+        click(filter, selected ? MINT_PANEL : PANEL, 14, selected ? 0xff2c5d53 : BORDER, action);
+        filter.setSelected(selected);
+        filter.setTag("filter-" + label);
+        return filter;
+    }
+
+    private void addWatchFilters(LinearLayout filters, int height) {
+        String[] tabs = {playlistMode ? "Подборка" : "Все", "Фильмы", "Сериалы"};
+        for (int i = 0; i < tabs.length; i++) {
+            int index = i;
+            if (i > 0) gap(filters, 7);
+            filters.addView(filterChip(tabs[i], i == watchFilter, () -> setFilter(index)),
+                    new LinearLayout.LayoutParams(0, dp(this, height), 1));
+        }
+    }
+
+    private void renderAiring(String term, boolean preservePosition) {
+        long now = System.currentTimeMillis();
+        long period = now / DISPLAY_REFRESH;
+        if (guide != airingGuide || catalog.playlist != airingPlaylist || period != airingPeriod) {
+            airingEntries = Airing.current(guide, catalog.playlist.channels, now);
+            airingGuide = guide;
+            airingPlaylist = catalog.playlist;
+            airingPeriod = period;
+        }
+        List<Airing.Entry> matches = new ArrayList<>();
+        Airing.Entry details = null;
+        for (Airing.Entry entry : airingEntries) {
+            if (watchFilter == 1 && entry.info.kind != Airing.Kind.FILM) continue;
+            if (watchFilter == 2 && entry.info.kind != Airing.Kind.SERIES) continue;
+            if (!term.isEmpty() && !Playlist.searchKey(entry.info.name + " " + entry.channel.title).contains(term)) continue;
+            Airing.Entry enriched = entry.withInfo(filmCatalog.enrich(entry.info));
+            matches.add(enriched);
+            if (openBroadcast != null && openBroadcast.channel == entry.channel
+                    && openBroadcast.programme.start == entry.programme.start) details = enriched;
+        }
+        matches.sort(Airing.order(timeOrder, ratingSource, now));
+        if (!inlineWatchControls) {
+            LinearLayout sorting = row(this);
+            sorting.addView(sortButton(false), new LinearLayout.LayoutParams(0, dp(this, 50), 1));
+            gap(sorting, 8);
+            sorting.addView(sortButton(true), new LinearLayout.LayoutParams(0, dp(this, 50), 1));
+            content.addView(sorting, MATCH, WRAP);
+            gap(content, 12);
+        }
+        if (matches.isEmpty()) {
+            if (guideWorking && airingEntries.isEmpty()) {
+                empty("guide", "Загружаем программу передач", "Подборка появится, когда найдём расписание каналов.", null, null);
+            } else if (catalog.playlist.channels.isEmpty()) {
+                empty("live", "В плейлисте нет телеканалов", "Фильмы и сериалы из подписки доступны во вкладке «Из M3U».",
+                        movies.isEmpty() && series.isEmpty() ? null : "Открыть видео из M3U", () -> setWatchMode(true));
+            } else if (guide.schedules.isEmpty()) {
+                empty("guide", "Телепрограмма пока недоступна", "Подключите XMLTV или обновите поиск программы передач.",
+                        "Открыть источники", () -> selectTab(SOURCES));
+            } else {
+                empty("movie", "Ничего не найдено", term.isEmpty() ? "В доступной программе сейчас нет передач этого типа."
+                        : "Попробуйте другое название фильма, сериала или канала.", null, null);
+            }
+            return;
+        }
+        int first = preservePosition ? Math.max(0, guideLayout.findFirstVisibleItemPosition() - 1) : 0;
+        first = Math.min(first, matches.size() - 1);
+        int last = preservePosition ? guideLayout.findLastVisibleItemPosition() + 2 * gridColumns : 0;
+        last = Math.min(matches.size(), Math.max(first + 8, last));
+        List<Airing.Entry> visibleEntries = new ArrayList<>(matches.subList(first, last));
+        if (details != null && !visibleEntries.contains(details)) visibleEntries.add(0, details);
+        filmCatalog.request(visibleEntries, matches, ratingSource);
+        int scored = 0, checking = 0;
+        for (Airing.Entry entry : matches) {
+            boolean pending = filmCatalog.checkingRating(entry, ratingSource, now);
+            if (ratingSource.score(entry.info) > 0) scored++;
+            else if (pending) checking++;
+            guideItems.add(new GuideItem(entry.channel, entry.programme, entry, ratingSource, pending, now));
+        }
+        String status = ratingName(ratingSource) + " · с оценкой " + scored + " из " + matches.size();
+        if (checking > 0) status += " · проверяем " + checking;
+        content.addView(text(this, "Интервалы по " + Airing.TIME_INTERVAL_MINUTES + " мин · внутри по рейтингу", 12, SECONDARY, 500), MATCH, WRAP);
+        gap(content, 4);
+        content.addView(text(this, status, 12, SECONDARY, 500), MATCH, WRAP);
+        gap(content, 8);
+    }
+
+    private static final class GuideItem {
+        static final GuideItem HEADER = new GuideItem(null, null, null, null, false, 0);
+        final Playlist.Entry channel;
+        final Guide.Programme programme;
+        final Airing.Entry broadcast;
+        final Airing.Sort source;
+        final boolean checking;
+        final long now;
+
+        GuideItem(Playlist.Entry channel, Guide.Programme programme, Airing.Entry broadcast,
+                  Airing.Sort source, boolean checking, long now) {
+            this.channel = channel;
+            this.programme = programme;
+            this.broadcast = broadcast;
+            this.source = source;
+            this.checking = checking;
+            this.now = now;
+        }
+    }
+
+    private static final DiffUtil.ItemCallback<GuideItem> GUIDE_DIFF = new DiffUtil.ItemCallback<GuideItem>() {
+        @Override public boolean areItemsTheSame(GuideItem previous, GuideItem next) {
+            if (previous == GuideItem.HEADER || next == GuideItem.HEADER) return previous == next;
+            if (previous.channel != next.channel) return false;
+            if (previous.broadcast == null || next.broadcast == null) return previous.broadcast == next.broadcast;
+            return previous.programme.start == next.programme.start;
+        }
+
+        @Override public boolean areContentsTheSame(GuideItem previous, GuideItem next) {
+            if (previous.programme != next.programme) return false;
+            if (next.programme != null && previous.now / DISPLAY_REFRESH != next.now / DISPLAY_REFRESH) return false;
+            if (next.broadcast == null) return true;
+            if (previous.source != next.source || previous.checking != next.checking) return false;
+            Airing.Info a = previous.broadcast.info, b = next.broadcast.info;
+            return a.imdb == b.imdb && a.kp == b.kp && a.kind.equals(b.kind) && a.year == b.year
+                    && a.name.equals(b.name) && a.description.equals(b.description) && a.poster.equals(b.poster)
+                    && a.source.equals(b.source);
+        }
+    };
+
+    private final class GuideCards extends ListAdapter<GuideItem, RecyclerView.ViewHolder> {
+        GuideCards() { super(GUIDE_DIFF); }
+
+        @Override public int getItemViewType(int position) {
+            GuideItem item = getItem(position);
+            return item == GuideItem.HEADER ? 0 : item.broadcast == null ? 1 : 2;
+        }
+
+        @Override public RecyclerView.ViewHolder onCreateViewHolder(ViewGroup parent, int type) {
+            if (type == 1) return new ChannelCard(guideCard(16));
+            if (type == 2) return new BroadcastCard(guideCard(18));
+            FrameLayout frame = new FrameLayout(MainActivity.this);
+            RecyclerView.LayoutParams params = new RecyclerView.LayoutParams(MATCH, WRAP);
+            int inset = dp(MainActivity.this, 5);
+            params.setMargins(inset, 0, inset, 0);
+            frame.setLayoutParams(params);
+            return new RecyclerView.ViewHolder(frame) {};
+        }
+
+        @Override public void onBindViewHolder(RecyclerView.ViewHolder holder, int position) {
+            GuideItem item = getItem(position);
+            if (holder instanceof BroadcastCard) ((BroadcastCard) holder).bind(item);
+            else if (holder instanceof ChannelCard) ((ChannelCard) holder).bind(item);
+            else {
+                FrameLayout frame = (FrameLayout) holder.itemView;
+                if (guideHeader.getParent() == frame) return;
+                if (guideHeader.getParent() instanceof ViewGroup) ((ViewGroup) guideHeader.getParent()).removeView(guideHeader);
+                frame.addView(guideHeader, MATCH, WRAP);
+            }
+        }
+    }
+
+    private LinearLayout guideCard(int radius) {
+        LinearLayout card = row(this);
+        card.setBackground(background(this, PANEL, radius, BORDER));
+        RecyclerView.LayoutParams params = new RecyclerView.LayoutParams(MATCH, WRAP);
+        params.setMargins(dp(this, 5), 0, dp(this, 5), dp(this, 10));
+        card.setLayoutParams(params);
+        return card;
+    }
+
+    private final class BroadcastCard extends RecyclerView.ViewHolder {
+        private final LinearLayout summary;
+        private final CardCover cover = new CardCover();
+        private final TextView kind, title, channel, time, ratings, description;
+        private final View play;
+        private Airing.Entry entry;
+
+        BroadcastCard(LinearLayout card) {
+            super(card);
+            summary = row(MainActivity.this);
+            click(summary, Color.TRANSPARENT, 18, 0, () -> showBroadcast(entry));
+            padding(summary, 10, 10, 5, 10);
+            summary.addView(cover.frame, dp(MainActivity.this, 82), dp(MainActivity.this, 82 * 1.47f));
+            gap(summary, 12);
+            LinearLayout body = column(MainActivity.this);
+            kind = text(MainActivity.this, "", 10, MINT, 700);
+            kind.setLetterSpacing(.08f);
+            body.addView(kind, MATCH, WRAP);
+            gap(body, 5);
+            title = limited("", 16, WHITE, 700, 2);
+            body.addView(title, MATCH, WRAP);
+            gap(body, 5);
+            channel = limited("", 12, SECONDARY, 500, 2);
+            body.addView(channel, MATCH, WRAP);
+            gap(body, 5);
+            time = limited("", 11, MUTED, 500, 2);
+            body.addView(time, MATCH, WRAP);
+            gap(body, 5);
+            ratings = limited("", 12, SECONDARY, 500, 2);
+            body.addView(ratings, MATCH, WRAP);
+            description = limited("", 12, SECONDARY, 400, 2);
+            LinearLayout.LayoutParams descriptionParams = new LinearLayout.LayoutParams(MATCH, WRAP);
+            descriptionParams.topMargin = dp(MainActivity.this, 6);
+            body.addView(description, descriptionParams);
+            summary.addView(body, new LinearLayout.LayoutParams(0, WRAP, 1));
+            card.addView(summary, new LinearLayout.LayoutParams(0, WRAP, 1));
+            play = iconButton("play", "", () -> MainActivity.this.play(entry.channel));
+            LinearLayout.LayoutParams actionParams = new LinearLayout.LayoutParams(dp(MainActivity.this, 46), dp(MainActivity.this, 46));
+            actionParams.setMargins(0, 0, dp(MainActivity.this, 8), 0);
+            card.addView(play, actionParams);
+        }
+
+        void bind(GuideItem item) {
+            entry = item.broadcast;
+            Airing.Info info = entry.info;
+            summary.setTag("broadcast-" + entry.rowKey());
+            summary.setContentDescription(info.name + ". " + entry.channel.title + ". Подробнее");
+            play.setTag("broadcast-play-" + entry.rowKey());
+            play.setContentDescription("Смотреть эфир. " + entry.channel.title + ". " + info.name);
+            int coverWidth = gridColumns > 1 ? 70 : 82;
+            ViewGroup.LayoutParams coverParams = cover.frame.getLayoutParams();
+            if (coverParams.width != dp(MainActivity.this, coverWidth)) {
+                coverParams.width = dp(MainActivity.this, coverWidth);
+                coverParams.height = dp(MainActivity.this, coverWidth * 1.47f);
+                cover.frame.setLayoutParams(coverParams);
+            }
+            cover.bind(entry);
+            kind.setText(info.kind == Airing.Kind.SERIES ? "СЕРИАЛ" : "ФИЛЬМ");
+            title.setText(info.name);
+            channel.setText(getString(R.string.channel_and_time, entry.channel.title, programmeTime(entry.programme)));
+            time.setText(airTime(entry.programme, item.now));
+            boolean rated = item.source.score(info) > 0;
+            ratings.setText(cardRatings(entry, item.source, item.checking));
+            ratings.setTextColor(color(MainActivity.this, rated ? MINT : SECONDARY));
+            description.setText(info.description);
+            description.setVisibility(info.description.isEmpty() ? View.GONE : View.VISIBLE);
+        }
+    }
+
+    private final class CardCover {
+        final FrameLayout frame = new FrameLayout(MainActivity.this);
+        final ImageView poster = picture("", ImageView.ScaleType.CENTER_CROP);
+        private Ui.Artwork placeholder;
+        private Airing.Kind kind;
+
+        CardCover() {
+            frame.setBackground(background(MainActivity.this, PANEL, 10, BORDER));
+            frame.setClipToOutline(true);
+            frame.addView(poster, MATCH, MATCH);
+        }
+
+        void bind(Airing.Entry entry) {
+            Airing.Info info = entry.info;
+            if (kind != info.kind) {
+                if (placeholder != null) frame.removeView(placeholder);
+                kind = info.kind;
+                boolean series = kind == Airing.Kind.SERIES;
+                placeholder = new Ui.Artwork(MainActivity.this, false, series ? Playlist.Kind.SERIES : Playlist.Kind.MOVIE,
+                        series ? 0xffaeb9fc : MINT);
+                frame.addView(placeholder, 0, new FrameLayout.LayoutParams(MATCH, MATCH));
+            }
+            posters.load(info.poster, poster, () -> filmCatalog.posterFailed(entry.original, info.poster));
+        }
+    }
+
+    private FrameLayout cover(Airing.Entry entry) {
+        CardCover cover = new CardCover();
+        cover.bind(entry);
+        return cover.frame;
+    }
+
+    private TextView limited(String value, int size, int tint, int weight, int lines) {
+        TextView label = text(this, value, size, tint, weight);
+        label.setMaxLines(lines);
+        label.setEllipsize(TextUtils.TruncateAt.END);
+        return label;
+    }
+
+    private void showBroadcast(Airing.Entry entry) {
+        Airing.Info info = entry.info;
+        ScrollView scrollDescription = new ScrollView(this);
+        LinearLayout details = column(this);
+        padding(details, 22, 8, 22, 12);
+        LinearLayout heading = row(this);
+        heading.setGravity(Gravity.TOP);
+        heading.addView(cover(entry), dp(this, 86), dp(this, 126));
+        gap(heading, 14);
+        LinearLayout labels = column(this);
+        String kind = info.kind == Airing.Kind.SERIES ? "Сериал" : "Фильм";
+        labels.addView(text(this, info.year > 0 ? kind + " · " + info.year : kind, 15, WHITE, 700), MATCH, WRAP);
+        gap(labels, 7);
+        labels.addView(text(this, entry.channel.title + " · " + format(CLOCK, entry.programme.start) + "–"
+                + format(CLOCK, entry.programme.end), 14, SECONDARY, 500), MATCH, WRAP);
+        gap(labels, 7);
+        labels.addView(text(this, airTime(entry.programme, System.currentTimeMillis()), 13, MUTED, 500), MATCH, WRAP);
+        heading.addView(labels, new LinearLayout.LayoutParams(0, WRAP, 1));
+        details.addView(heading, MATCH, WRAP);
+        gap(details, 10);
+        TextView imdb = text(this, "", 14, SECONDARY, 500);
+        TextView kp = text(this, "", 14, SECONDARY, 500);
+        details.addView(imdb, MATCH, WRAP);
+        gap(details, 5);
+        details.addView(kp, MATCH, WRAP);
+        openBroadcast = entry;
+        refreshBroadcastRatings = () -> {
+            Airing.Entry updated = entry.withInfo(filmCatalog.enrich(entry.original));
+            long now = System.currentTimeMillis();
+            setDetailRating(imdb, updated, Airing.Sort.IMDB, now);
+            setDetailRating(kp, updated, Airing.Sort.KINOPOISK, now);
+        };
+        refreshBroadcastRatings.run();
+        gap(details, 14);
+        details.addView(text(this, info.description.isEmpty() ? "Описание пока недоступно" : info.description, 15, SECONDARY, 400), MATCH, WRAP);
+        if (!info.source.isEmpty()) {
+            gap(details, 9);
+            String host = Uri.parse(info.source).getHost();
+            String credit = host != null && host.endsWith(".wikipedia.org") ? "Википедия · CC BY-SA"
+                    : "commons.wikimedia.org".equals(host) ? "Wikimedia Commons" : "www.tvmaze.com".equals(host) ? "TVmaze"
+                    : "www.stremio.com".equals(host) ? "Cinemeta" : "Источник данных";
+            TextView attribution = text(this, credit, 13, MINT, 500);
+            padding(attribution, 8, 10, 8, 10);
+            click(attribution, PANEL, 8, BORDER, () -> {
+                try { startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(info.source))); }
+                catch (android.content.ActivityNotFoundException ignored) {
+                    Toast.makeText(this, "На устройстве нет браузера", Toast.LENGTH_SHORT).show();
+                }
+            });
+            details.addView(attribution, WRAP, WRAP);
+        }
+        scrollDescription.addView(details, MATCH, WRAP);
+        new AlertDialog.Builder(this).setTitle(info.name).setView(scrollDescription).setNegativeButton("Закрыть", null)
+                .setOnDismissListener(dialog -> {
+                    openBroadcast = null;
+                    refreshBroadcastRatings = null;
+                })
+                .setPositiveButton("Смотреть эфир", (dialog, button) -> play(entry.channel)).show();
+    }
+
+    private static String cardRatings(Airing.Entry entry, Airing.Sort source, boolean checking) {
+        Airing.Sort other = source == Airing.Sort.IMDB ? Airing.Sort.KINOPOISK : Airing.Sort.IMDB;
+        String label = ratingText(source, source.score(entry.info), checking);
+        double otherScore = other.score(entry.info);
+        return otherScore > 0 ? label + " · " + ratingText(other, otherScore, false) : label;
+    }
+
+    private static String ratingText(Airing.Sort source, double score, boolean checking) {
+        if (score > 0) return ratingName(source) + " " + String.format(RU, "%.1f", score);
+        return ratingName(source) + (checking ? " · проверяем…" : " · нет оценки");
+    }
+
+    private void setDetailRating(TextView label, Airing.Entry entry, Airing.Sort source, long now) {
+        boolean inGuide = source.score(entry.original) > 0;
+        String score = ratingText(source, source.score(entry.info), filmCatalog.checkingRating(entry, source, now));
+        label.setText(inGuide ? getString(R.string.rating_from_guide, score) : score);
+        label.setTextColor(color(this, source.score(entry.info) > 0 ? MINT : SECONDARY));
+    }
+
+    private static String ratingName(Airing.Sort source) {
+        return source == Airing.Sort.IMDB ? "IMDb" : "Кинопоиск";
+    }
+
+    private static String airTime(Guide.Programme programme, long now) {
+        long elapsed = Math.min(programme.end - programme.start, Math.max(0, now - programme.start));
+        return "В эфире " + minutes(elapsed) + " · Осталось " + minutes(Math.max(0, programme.end - now));
+    }
+
+    private String programmeTime(Guide.Programme programme) {
+        return getString(R.string.programme_time, format(CLOCK, programme.start), format(CLOCK, programme.end));
+    }
+
+    private static String minutes(long millis) {
+        long minutes = millis / 60_000;
+        return minutes >= 60 ? minutes / 60 + " ч " + minutes % 60 + " мин" : minutes + " мин";
+    }
+
+    private View sortIcon(boolean ratings) {
+        String label = ratings ? "По рейтингу" : "По времени";
+        Ui.Icon button = new Ui.Icon(this, ratings ? "spark" : "clock", MINT, 19);
+        button.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_YES);
+        button.setContentDescription(label + ". " + (ratings ? ratingSource.label : timeOrder.label));
+        button.setTooltipText(label);
+        button.setTag(ratings ? "sort-rating" : "sort-time");
+        click(button, MINT_PANEL, 12, BORDER, () -> showSort(ratings));
+        return button;
+    }
+
+    private View sortButton(boolean ratings) {
+        String label = ratings ? "По рейтингу" : "По времени";
+        String subtitle = ratings ? ratingName(ratingSource) : timeOrder.label;
+        LinearLayout button = column(this);
+        button.setGravity(Gravity.CENTER_VERTICAL);
+        padding(button, 11, 3, 10, 3);
+        button.addView(text(this, label, 13, MINT, 700), MATCH, WRAP);
+        gap(button, 4);
+        button.addView(limited(subtitle, 11, SECONDARY, 500, 1), MATCH, WRAP);
+        button.setContentDescription(label + ". " + subtitle);
+        button.setTag(ratings ? "sort-rating" : "sort-time");
+        click(button, MINT_PANEL, 12, BORDER, () -> showSort(ratings));
+        return button;
+    }
+
+    private void showSort(boolean ratings) {
+        Airing.Sort[] options = ratings ? new Airing.Sort[]{Airing.Sort.IMDB, Airing.Sort.KINOPOISK}
+                : new Airing.Sort[]{Airing.Sort.NEWEST, Airing.Sort.LONGEST, Airing.Sort.ENDING};
+        String[] labels = new String[options.length];
+        int checked = -1;
+        for (int i = 0; i < options.length; i++) {
+            labels[i] = options[i].label;
+            if ((ratings ? ratingSource : timeOrder) == options[i]) checked = i;
+        }
+        new AlertDialog.Builder(this).setTitle(ratings ? "По рейтингу" : "По времени эфира")
+                .setSingleChoiceItems(labels, checked, (dialog, selected) -> {
+                    if (ratings) {
+                        ratingSource = options[selected];
+                        store.setAiringRatingSource(ratingSource);
+                    } else {
+                        timeOrder = options[selected];
+                        store.setAiringTimeOrder(timeOrder);
+                    }
+                    dialog.dismiss();
+                    limit = PAGE_SIZE;
+                    render(false);
+                }).setNegativeButton("Закрыть", null).show();
+    }
+
+    private void showThemes() {
+        int selected = java.util.Arrays.asList(THEME_KEYS).indexOf(store.theme());
+        new AlertDialog.Builder(this).setTitle("Оформление").setSingleChoiceItems(THEME_NAMES, selected, (dialog, index) -> {
+            dialog.dismiss();
+            String theme = THEME_KEYS[index];
+            if (!theme.equals(store.theme())) {
+                store.setTheme(theme);
+                recreate();
+            }
+        }).setNegativeButton("Закрыть", null).show();
+    }
+
+    private void renderWatchItems(String term) {
+        if (catalog == null) {
+            empty("sources", catalogWorking ? "Загружаем плейлист" : "Подключите плейлист",
+                    "Фильмы и сериалы появятся здесь после импорта M3U.", catalogWorking ? null : "Добавить подписку", this::showPlaylistDialog);
+            return;
+        }
+        if (watchFilter == 0 && term.isEmpty()) {
+            Show featured = !movies.isEmpty() ? movies.get(0) : !series.isEmpty() ? series.get(0) : null;
+            if (featured == null) {
+                empty("movie", "В каталоге пока пусто", "В подписке пока есть только телеканалы.", "Сейчас в эфире", () -> selectTab(LIVE));
+                return;
+            }
+            hero(featured);
+            if (!movies.isEmpty()) shelf("Фильмы", movies, 1);
+            if (!series.isEmpty()) shelf("Сериалы", series, 2);
+            return;
+        }
+        List<Show> matches = new ArrayList<>();
+        if (watchFilter != 2) for (Show movie : movies) if (movie.matches(term)) matches.add(movie);
+        if (watchFilter != 1) for (Show show : series) if (show.matches(term)) matches.add(show);
+        if (matches.isEmpty()) {
+            empty(watchFilter == 2 ? "series" : "movie", term.isEmpty() ? "Здесь пока пусто" : "Ничего не найдено",
+                    term.isEmpty() ? "В подключённом плейлисте нет записей для этого раздела." : "Попробуйте изменить поисковый запрос.", null, null);
+            return;
+        }
+        for (int i = 0; i < Math.min(limit, matches.size()); i += 2) {
+            LinearLayout row = row(this);
+            row.setGravity(Gravity.TOP);
+            row.addView(showCard(matches.get(i)), new LinearLayout.LayoutParams(0, WRAP, 1));
+            gap(row, 10);
+            View second = i + 1 < Math.min(limit, matches.size()) ? showCard(matches.get(i + 1)) : new View(this);
+            row.addView(second, new LinearLayout.LayoutParams(0, WRAP, 1));
+            content.addView(row, MATCH, WRAP);
+            gap(content, 10);
+        }
+        more(matches.size());
+    }
+
+    private void hero(Show show) {
+        FrameLayout card = new FrameLayout(this);
+        card.setBackground(background(this, PANEL, 23, 0));
+        card.setClipToOutline(true);
+        Playlist.Kind kind = show == null ? Playlist.Kind.MOVIE : show.lead.kind;
+        card.addView(new Ui.Artwork(this, true, kind, MINT), new FrameLayout.LayoutParams(MATCH, MATCH));
+        if (show != null && !show.lead.logo.isEmpty()) {
+            ImageView image = picture(show.lead.logo, ImageView.ScaleType.CENTER_CROP);
+            card.addView(image, new FrameLayout.LayoutParams(MATCH, MATCH));
+            View veil = new View(this);
+            veil.setBackground(new GradientDrawable(GradientDrawable.Orientation.BL_TR, Ui.day(this)
+                    ? new int[]{0xffeff8f5, 0xe7dcefe9, 0x28ebf3ee} : new int[]{0xff111c28, 0xc1192632, 0x2a132430}));
+            card.addView(veil, new FrameLayout.LayoutParams(MATCH, MATCH));
+        }
+        LinearLayout body = column(this);
+        padding(body, 19, 20, 19, 21);
+        if (show != null) {
+            TextView label = text(this, kind == Playlist.Kind.SERIES ? "СЕРИАЛ" : "ФИЛЬМ", 11, MINT, 700);
+            label.setLetterSpacing(.13f);
+            label.setBackground(background(this, 0xff203d40, 8, 0));
+            padding(label, 9, 6, 9, 6);
+            body.addView(label, WRAP, WRAP);
+            gap(body, 13);
+        }
+        TextView headline = text(this, show == null ? "Подключите\nподписку" : show.title, 28, WHITE, 700);
+        headline.setMaxLines(2);
+        headline.setEllipsize(TextUtils.TruncateAt.END);
+        body.addView(headline, MATCH, WRAP);
+        gap(body, 9);
+        TextView subtitle = text(this, show == null ? "Добавьте M3U, чтобы собрать\nканалы, фильмы и сериалы" : showMetadata(show), 14, SECONDARY, 400);
+        subtitle.setMaxLines(2);
+        body.addView(subtitle, MATCH, WRAP);
+        gap(body, 16);
+        body.addView(action(show == null ? "Добавить подписку" : show.entries.size() > 1 ? "Список серий" : "Смотреть",
+                show == null ? "plus" : "play", true, show == null ? this::showPlaylistDialog : () -> openShow(show)), WRAP, dp(this, 47));
+        FrameLayout.LayoutParams bodyParams = new FrameLayout.LayoutParams(MATCH, WRAP, Gravity.BOTTOM);
+        card.addView(body, bodyParams);
+        card.setMinimumHeight(dp(this, 245));
+        content.addView(card, MATCH, WRAP);
+    }
+
+    private void shelf(String title, List<Show> items, int filter) {
+        gap(content, 24);
+        LinearLayout section = row(this);
+        section.addView(text(this, title, 21, WHITE, 700), new LinearLayout.LayoutParams(0, WRAP, 1));
+        TextView all = text(this, "Все", 14, MINT, 500);
+        padding(all, 12, 12, 12, 12);
+        click(all, BG, 11, 0, () -> setFilter(filter));
+        section.addView(all, WRAP, WRAP);
+        content.addView(section, MATCH, WRAP);
+        gap(content, 6);
+        HorizontalScrollView shelf = new HorizontalScrollView(this);
+        shelf.setHorizontalScrollBarEnabled(false);
+        LinearLayout cards = row(this);
+        cards.setGravity(Gravity.TOP);
+        for (int i = 0; i < Math.min(items.size(), 8); i++) {
+            if (i > 0) gap(cards, 10);
+            cards.addView(showCard(items.get(i)), dp(this, 144), WRAP);
+        }
+        shelf.addView(cards, WRAP, WRAP);
+        content.addView(shelf, MATCH, WRAP);
+    }
+
+    private View showCard(Show show) {
+        LinearLayout card = column(this);
+        click(card, PANEL, 16, BORDER, () -> openShow(show));
+        card.setClipToOutline(true);
+        FrameLayout image = new FrameLayout(this);
+        int accent = show.lead.kind == Playlist.Kind.SERIES ? 0xffaeb9fc : MINT;
+        image.addView(new Ui.Artwork(this, false, show.lead.kind, accent), MATCH, MATCH);
+        image.addView(picture(show.lead.logo, ImageView.ScaleType.CENTER_CROP), MATCH, MATCH);
+        card.addView(image, MATCH, dp(this, 137));
+        LinearLayout copy = column(this);
+        padding(copy, 12, 11, 12, 12);
+        TextView name = text(this, show.title, 15, WHITE, 700);
+        name.setMaxLines(2);
+        name.setMinLines(2);
+        name.setEllipsize(TextUtils.TruncateAt.END);
+        copy.addView(name, MATCH, WRAP);
+        gap(copy, 5);
+        TextView detail = text(this, showMetadata(show), 12, MUTED, 400);
+        detail.setSingleLine();
+        detail.setEllipsize(TextUtils.TruncateAt.END);
+        copy.addView(detail, MATCH, WRAP);
+        card.addView(copy, MATCH, WRAP);
+        return card;
+    }
+
+    private String showMetadata(Show show) {
+        if (show.lead.kind == Playlist.Kind.SERIES && show.entries.size() > 1) return counted(show.entries.size(), "серия", "серии", "серий");
+        if (show.lead.kind == Playlist.Kind.SERIES && !show.lead.episodeLabel.isEmpty()) return show.lead.episodeLabel;
+        return show.lead.group.isEmpty() ? show.lead.kind == Playlist.Kind.SERIES ? "Сериал" : "Фильм" : show.lead.group;
+    }
+
+    private int liveGroupIndex() {
+        Playlist playlist = catalog.playlist;
+        if (playlist != groupedPlaylist) {
+            groupedPlaylist = playlist;
+            liveGroups = LiveBrowser.groups(playlist.channels);
+        }
+        for (int i = 0; i < liveGroups.size(); i++) {
+            if (java.util.Objects.equals(liveGroup, liveGroups.get(i).key)) return i;
+        }
+        liveGroup = null;
+        return 0;
+    }
+
+    private void selectLiveGroup(String group) {
+        if (java.util.Objects.equals(group, liveGroup)) return;
+        liveGroup = group;
+        liveChannel = null;
+        limit = PAGE_SIZE;
+        render(false);
+    }
+
+    private List<Playlist.Entry> liveMatches(long now) {
+        List<Playlist.Entry> matches = new ArrayList<>();
+        String term = Playlist.searchKey(query);
+        for (Playlist.Entry channel : catalog.playlist.channels) {
+            if (liveGroup != null && !liveGroup.equals(channel.group)) continue;
+            if (channel.searchText.contains(term)) matches.add(channel);
+            else {
+                Guide.Programme programme = guide.current(channel, now);
+                if (programme != null && Playlist.searchKey(programme.title).contains(term)) matches.add(channel);
+            }
+        }
+        return matches;
+    }
+
+    private void renderLiveBrowser() {
+        int groupIndex = liveGroupIndex();
+        long now = System.currentTimeMillis();
+        List<Playlist.Entry> channels = liveMatches(now);
+        int selection = channels.isEmpty() ? -1 : 0;
+        for (int i = 0; liveChannel != null && i < channels.size(); i++) {
+            if (liveChannel.equals(LiveBrowser.channelKey(channels.get(i)))) { selection = i; break; }
+        }
+        liveBrowser.show(liveGroups, groupIndex, channels, selection, guide, now, guideWorking);
+    }
+
+    private void showLiveGroups(int selected) {
+        List<LiveBrowser.Group> groups = liveGroups;
+        String[] labels = new String[groups.size()];
+        for (int i = 0; i < labels.length; i++) {
+            LiveBrowser.Group group = groups.get(i);
+            labels[i] = group.title + " · " + group.count;
+        }
+        new AlertDialog.Builder(this).setTitle("Группы каналов").setSingleChoiceItems(labels, selected, (dialog, choice) -> {
+            dialog.dismiss();
+            selectLiveGroup(groups.get(choice).key);
+        }).setNegativeButton("Закрыть", null).show();
+    }
+
+    private void renderLive() {
+        long now = System.currentTimeMillis();
+        String date = format(DATE, now);
+        title("Сейчас в эфире", date.substring(0, 1).toUpperCase(RU) + date.substring(1));
+        if (catalog == null) {
+            empty("live", catalogWorking ? "Загружаем каналы" : "Каналы появятся здесь",
+                    "Добавьте M3U, чтобы смотреть эфир и узнавать, какие передачи идут прямо сейчас.",
+                    catalogWorking ? null : "Добавить подписку", this::showPlaylistDialog);
+            return;
+        }
+        List<Playlist.Entry> channels = catalog.playlist.channels;
+        if (channels.isEmpty()) {
+            empty("live", "В плейлисте нет телеканалов", "Фильмы и сериалы доступны в каталоге.", "Открыть каталог", () -> selectTab(WATCH));
+            return;
+        }
+        int groupIndex = liveGroupIndex();
+        View groupPicker = action(liveGroups.get(groupIndex).title, "sources", false, () -> showLiveGroups(groupIndex));
+        groupPicker.setTag("live-groups");
+        groupPicker.setContentDescription("Группа каналов. " + liveGroups.get(groupIndex).title);
+        content.addView(groupPicker, MATCH, dp(this, 46));
+        gap(content, 10);
+        List<Playlist.Entry> matches = liveMatches(now);
+        int covered = 0;
+        for (Playlist.Entry channel : matches) {
+            Guide.Programme programme = guide.current(channel, now);
+            if (programme != null) covered++;
+            guideItems.add(new GuideItem(channel, programme, null, null, false, now));
+        }
+        liveStatus(matches.size(), covered);
+        gap(content, 14);
+        if (matches.isEmpty()) {
+            empty("search", "Ничего не найдено", "Попробуйте другое название канала или передачи.", null, null);
+            return;
+        }
+    }
+
+    private void liveStatus(int channelCount, int covered) {
+        LinearLayout banner = row(this);
+        banner.setBackground(background(this, PANEL, 15, BORDER));
+        padding(banner, 12, 10, 7, 10);
+        if (guideWorking) {
+            ProgressBar spinner = new ProgressBar(this);
+            spinner.setIndeterminateTintList(ColorStateList.valueOf(color(this, MINT)));
+            spinner.setContentDescription("Ищем программу передач");
+            banner.addView(spinner, dp(this, 20), dp(this, 20));
+        } else {
+            banner.addView(new Ui.Icon(this, "guide", MINT, 19), dp(this, 22), dp(this, 22));
+        }
+        gap(banner, 9);
+        String status = guideWorking ? "Ищем программу передач…" : covered == 0 ? "Телепрограмма пока недоступна"
+                : "Телепрограмма · " + covered + " из " + channelCount;
+        banner.addView(text(this, status, 13, SECONDARY, 500), new LinearLayout.LayoutParams(0, WRAP, 1));
+        if (!guideWorking) banner.addView(iconButton("refresh", "Обновить программу", () -> startGuide(true)), dp(this, 43), dp(this, 40));
+        content.addView(banner, MATCH, WRAP);
+    }
+
+    private final class ChannelCard extends RecyclerView.ViewHolder {
+        private final LinearLayout button, programmeTime;
+        private final TextView initials, name, programme, clock;
+        private final ImageView logo;
+        private final View schedule;
+        private final ClipDrawable fill;
+        private Playlist.Entry channel;
+
+        ChannelCard(LinearLayout card) {
+            super(card);
+            button = row(MainActivity.this);
+            padding(button, 10, 12, 2, 12);
+            click(button, Color.TRANSPARENT, 15, 0, () -> play(channel));
+            FrameLayout artwork = new FrameLayout(MainActivity.this);
+            artwork.setBackground(background(MainActivity.this, 0xff293a4c, 11, 0));
+            initials = text(MainActivity.this, "", 15, MINT, 700);
+            initials.setGravity(Gravity.CENTER);
+            artwork.addView(initials, MATCH, MATCH);
+            logo = picture("", ImageView.ScaleType.FIT_CENTER);
+            artwork.addView(logo, MATCH, MATCH);
+            button.addView(artwork, dp(MainActivity.this, 44), dp(MainActivity.this, 44));
+            gap(button, 11);
+            LinearLayout details = column(MainActivity.this);
+            name = limited("", 15, WHITE, 700, 1);
+            details.addView(name, MATCH, WRAP);
+            gap(details, 5);
+            programme = limited("", 13, SECONDARY, 400, 2);
+            details.addView(programme, MATCH, WRAP);
+            programmeTime = column(MainActivity.this);
+            gap(programmeTime, 6);
+            clock = text(MainActivity.this, "", 11, MINT, 500);
+            programmeTime.addView(clock, MATCH, WRAP);
+            gap(programmeTime, 5);
+            View progress = new View(MainActivity.this);
+            fill = new ClipDrawable(background(MainActivity.this, MINT, 3, 0), Gravity.START, ClipDrawable.HORIZONTAL);
+            progress.setBackground(new LayerDrawable(new Drawable[]{
+                    background(MainActivity.this, 0xff334452, 3, 0), fill}));
+            programmeTime.addView(progress, MATCH, dp(MainActivity.this, 3));
+            details.addView(programmeTime, MATCH, WRAP);
+            button.addView(details, new LinearLayout.LayoutParams(0, WRAP, 1));
+            card.addView(button, new LinearLayout.LayoutParams(0, WRAP, 1));
+            schedule = iconButton("guide", "", () -> showSchedule(channel));
+            LinearLayout.LayoutParams scheduleParams = new LinearLayout.LayoutParams(dp(MainActivity.this, 43), dp(MainActivity.this, 45));
+            scheduleParams.setMargins(dp(MainActivity.this, 4), 0, dp(MainActivity.this, 5), 0);
+            card.addView(schedule, scheduleParams);
+        }
+
+        void bind(GuideItem item) {
+            channel = item.channel;
+            Guide.Programme current = item.programme;
+            button.setTag("channel-" + Guide.key(channel));
+            button.setContentDescription(channel.title + (current == null ? "" : ", " + current.title) + ". Смотреть канал");
+            schedule.setContentDescription("Программа передач. " + channel.title);
+            initials.setText(initials(channel.title));
+            name.setText(channel.title);
+            programme.setText(current == null ? "Нет данных о передаче" : current.title);
+            programmeTime.setVisibility(current == null ? View.GONE : View.VISIBLE);
+            if (current != null) {
+                clock.setText(programmeTime(current));
+                fill.setLevel(Math.round(10_000f * (item.now - current.start) / (current.end - current.start)));
+            }
+            posters.load(channel.logo, logo);
+        }
+    }
+
+    private void showSchedule(Playlist.Entry channel) {
+        List<String> rows = new ArrayList<>();
+        List<Guide.Programme> upcoming = new ArrayList<>();
+        long now = System.currentTimeMillis();
+        for (Guide.Programme item : guide.schedule(channel)) {
+            if (item.end <= now) continue;
+            upcoming.add(item);
+            String heading = item.isOn(now) ? "Сейчас · " + format(CLOCK, item.start) : format(UPDATED, item.start);
+            String description = item.info.description;
+            rows.add(heading + "–" + format(CLOCK, item.end) + "\n" + item.title
+                    + (description.isEmpty() ? "" : "\n" + description));
+        }
+        AlertDialog.Builder builder = new AlertDialog.Builder(this).setTitle(channel.title)
+                .setPositiveButton("Смотреть канал", (dialog, button) -> play(channel)).setNegativeButton("Закрыть", null);
+        if (rows.isEmpty()) builder.setMessage(guideWorking ? "Ищем программу передач…" : "Для этого канала расписание пока не найдено.");
+        else builder.setItems(rows.toArray(new String[0]), (dialog, which) -> showGuideProgramme(channel, upcoming.get(which)));
+        builder.show();
+    }
+
+    private void showGuideProgramme(Playlist.Entry channel, Guide.Programme programme) {
+        ScrollView scrollDescription = new ScrollView(this);
+        LinearLayout details = column(this);
+        padding(details, 22, 6, 22, 12);
+        details.addView(text(this, channel.title, 15, WHITE, 700), MATCH, WRAP);
+        gap(details, 7);
+        details.addView(text(this, format(UPDATED, programme.start) + "–" + format(CLOCK, programme.end),
+                13, MINT, 500), MATCH, WRAP);
+        ImageView poster = picture("", ImageView.ScaleType.FIT_CENTER);
+        LinearLayout.LayoutParams artwork = new LinearLayout.LayoutParams(MATCH, dp(this, 160));
+        artwork.topMargin = dp(this, 12);
+        poster.setVisibility(View.GONE);
+        details.addView(poster, artwork);
+        gap(details, 12);
+        TextView description = text(this, "", 15, SECONDARY, 400);
+        details.addView(description, MATCH, WRAP);
+        scrollDescription.addView(details, MATCH, WRAP);
+
+        Airing.Info original = Airing.describe(channel, programme);
+        Airing.Entry entry = new Airing.Entry(channel, programme, original);
+        boolean canEnrich = original.kind != Airing.Kind.OTHER;
+        refreshGuideProgramme = () -> {
+            Airing.Info info = canEnrich ? filmCatalog.enrich(original) : original;
+            String summary = info.description.isEmpty() ? "Описание пока недоступно" : info.description;
+            if (!TextUtils.equals(description.getText(), summary)) description.setText(summary);
+            if (!info.poster.equals(poster.getTag())) {
+                poster.setVisibility(View.GONE);
+                posters.load(info.poster, poster, canEnrich ? () -> filmCatalog.posterFailed(original, info.poster) : null);
+            }
+            if (canEnrich && (info.description.isEmpty() || info.poster.isEmpty())) {
+                filmCatalog.request(java.util.Collections.singletonList(entry.withInfo(info)), java.util.Collections.emptyList(), ratingSource);
+            }
+        };
+        refreshGuideProgramme.run();
+        new AlertDialog.Builder(this).setTitle(programme.title).setView(scrollDescription)
+                .setOnDismissListener(dialog -> refreshGuideProgramme = null)
+                .setPositiveButton("Смотреть канал", (dialog, button) -> play(channel)).setNegativeButton("Закрыть", null).show();
+    }
+
+    private void renderSources() {
+        title("Источники", "Подписка и программа передач");
+        panelTitle("Подписка M3U", "link");
+        LinearLayout playlist = panel();
+        if (savedSource == null) {
+            playlist.addView(text(this, "Плейлист не подключён", 17, WHITE, 700), MATCH, WRAP);
+            gap(playlist, 7);
+            playlist.addView(text(this, "Вставьте ссылку от IPTV-провайдера или выберите M3U-файл на устройстве.", 14, SECONDARY, 400), MATCH, WRAP);
+        } else {
+            playlist.addView(text(this, savedSource.name, 17, WHITE, 700), MATCH, WRAP);
+            gap(playlist, 7);
+            String details = catalog == null ? "Локальная копия плейлиста"
+                    : counted(catalog.playlist.channels.size(), "канал", "канала", "каналов") + " · "
+                    + counted(movies.size(), "фильм", "фильма", "фильмов") + " · "
+                    + counted(series.size(), "сериал", "сериала", "сериалов");
+            playlist.addView(text(this, details, 13, SECONDARY, 400), MATCH, WRAP);
+            gap(playlist, 7);
+            playlist.addView(text(this, "Обновлено " + format(UPDATED, savedSource.updatedAt), 12, MUTED, 400), MATCH, WRAP);
+        }
+        gap(playlist, 14);
+        if (catalogWorking) playlist.addView(text(this, "Загружаем плейлист…", 14, MINT, 500), MATCH, WRAP);
+        else {
+            playlist.addView(action(savedSource == null ? "Добавить ссылку" : "Изменить подписку", "link", true, this::showPlaylistDialog), MATCH, dp(this, 47));
+            gap(playlist, 8);
+            playlist.addView(action("Импортировать файл", "file", false, this::chooseFile), MATCH, dp(this, 45));
+            if (savedSource != null && savedSource.isRemote()) {
+                gap(playlist, 8);
+                playlist.addView(action("Обновить плейлист", "refresh", false, () -> fetchPlaylist(savedSource.address, true)), MATCH, dp(this, 45));
+            }
+            if (savedSource != null) {
+                gap(playlist, 8);
+                TextView remove = text(this, "Удалить плейлист", 13, RED, 500);
+                remove.setGravity(Gravity.CENTER);
+                click(remove, Color.TRANSPARENT, 11, 0, this::confirmRemoval);
+                playlist.addView(remove, MATCH, dp(this, 42));
+            }
+        }
+        if (!sourceError.isEmpty()) {
+            gap(playlist, 12);
+            playlist.addView(text(this, sourceError, 13, RED, 500), MATCH, WRAP);
+        }
+        content.addView(playlist, MATCH, WRAP);
+        gap(content, 22);
+        panelTitle("Телепрограмма", "guide");
+        LinearLayout epg = panel();
+        Switch open = new Switch(this);
+        open.setText("Автопоиск в открытых источниках");
+        open.setTextColor(color(this, WHITE));
+        open.setTextSize(15);
+        open.setChecked(store.findPublicGuide());
+        open.setSwitchPadding(dp(this, 10));
+        open.setMinHeight(dp(this, 43));
+        open.setOnCheckedChangeListener((button, checked) -> {
+            store.setFindPublicGuide(checked);
+            startGuide(false);
+            if (catalog == null || catalog.playlist.channels.isEmpty()) render(true);
+        });
+        epg.addView(open, MATCH, WRAP);
+        gap(epg, 6);
+        epg.addView(text(this, "Открытые источники дополняют расписание, описания и постеры из вашего XMLTV.", 13, SECONDARY, 400), MATCH, WRAP);
+        gap(epg, 15);
+        epg.addView(text(this, "Частота обновления", 14, WHITE, 700), MATCH, WRAP);
+        gap(epg, 7);
+        View frequency = action(guideRefresh.label, "clock", false, this::showGuideRefresh);
+        frequency.setContentDescription("Частота обновления телегида. " + guideRefresh.label);
+        epg.addView(frequency, MATCH, dp(this, 46));
+        gap(epg, 15);
+        String custom = store.manualGuide();
+        if (!custom.isEmpty()) {
+            String host = Uri.parse(custom).getHost();
+            epg.addView(text(this, "Источник XMLTV · " + host, 13, MINT, 500), MATCH, WRAP);
+            gap(epg, 8);
+        }
+        epg.addView(action(custom.isEmpty() ? "Добавить ссылку XMLTV" : "Изменить ссылку XMLTV", "link", false, this::showGuideDialog), MATCH, dp(this, 46));
+        if (catalog != null && !catalog.playlist.channels.isEmpty()) {
+            gap(epg, 8);
+            if (guideWorking) {
+                epg.addView(text(this, "Ищем телепрограмму…", 13, MINT, 500), MATCH, WRAP);
+            } else {
+                if (guideCheckedAt > 0) {
+                    epg.addView(text(this, "Источники проверены " + format(UPDATED, guideCheckedAt), 12, MUTED, 400), MATCH, WRAP);
+                    gap(epg, 8);
+                }
+                epg.addView(action("Обновить программу", "refresh", false, () -> startGuide(true)), MATCH, dp(this, 46));
+            }
+        }
+        content.addView(epg, MATCH, WRAP);
+        gap(content, 22);
+        panelTitle("Оформление", "theme");
+        int selected = Math.max(0, java.util.Arrays.asList(THEME_KEYS).indexOf(store.theme()));
+        content.addView(action(THEME_NAMES[selected], "theme", false, this::showThemes), MATCH, dp(this, 46));
+    }
+
+    private void showGuideRefresh() {
+        Store.GuideRefresh[] options = Store.GuideRefresh.values();
+        String[] labels = new String[options.length];
+        for (int i = 0; i < options.length; i++) labels[i] = options[i].label;
+        new AlertDialog.Builder(this).setTitle("Частота обновления телегида")
+                .setSingleChoiceItems(labels, guideRefresh.ordinal(), (dialog, selected) -> {
+                    guideRefresh = options[selected];
+                    store.setGuideRefresh(guideRefresh);
+                    dialog.dismiss();
+                    if (guideRefreshDue()) startGuide(true);
+                    else render(true);
+                }).setNegativeButton("Закрыть", null).show();
+    }
+
+    private void panelTitle(String name, String kind) {
+        LinearLayout row = row(this);
+        row.addView(new Ui.Icon(this, kind, MINT, 19), dp(this, 22), dp(this, 22));
+        gap(row, 8);
+        row.addView(text(this, name, 20, WHITE, 700), WRAP, WRAP);
+        content.addView(row, MATCH, WRAP);
+        gap(content, 11);
+    }
+
+    private LinearLayout panel() {
+        LinearLayout panel = column(this);
+        panel.setBackground(background(this, PANEL, 17, BORDER));
+        padding(panel, 15, 15, 15, 15);
+        return panel;
+    }
+
+    private void showPlaylistDialog() {
+        if (catalogWorking) return;
+        showLinkDialog(false);
+    }
+
+    private void showGuideDialog() {
+        showLinkDialog(true);
+    }
+
+    private void showLinkDialog(boolean guideLink) {
+        LinearLayout form = column(this);
+        padding(form, 22, 14, 22, 8);
+        TextView help = text(this, guideLink ? "Вставьте адрес файла XMLTV или XMLTV.GZ." : "Вставьте ссылку на ваш плейлист M3U или M3U8.", 14, SECONDARY, 400);
+        form.addView(help, MATCH, WRAP);
+        gap(form, 13);
+        EditText url = field("https://");
+        url.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
+        url.setImeOptions(EditorInfo.IME_ACTION_DONE | EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING);
+        String previous = guideLink ? store.manualGuide() : savedSource == null ? "" : savedSource.address;
+        url.setText(previous);
+        url.setSelectAllOnFocus(true);
+        form.addView(url, MATCH, dp(this, 51));
+        AlertDialog.Builder builder = new AlertDialog.Builder(this)
+                .setTitle(guideLink ? "Источник телепрограммы" : "Подписка M3U")
+                .setView(form).setNegativeButton("Отмена", null)
+                .setPositiveButton(guideLink ? "Сохранить" : "Подключить", null);
+        if (!guideLink) builder.setNeutralButton("Файл", (dialog, button) -> chooseFile());
+        if (guideLink && !previous.isEmpty()) builder.setNeutralButton("Удалить", (dialog, button) -> updateManualGuide(""));
+        AlertDialog dialog = builder.create();
+        dialog.setOnShowListener(unused -> {
+            View positive = dialog.getButton(AlertDialog.BUTTON_POSITIVE);
+            Runnable submit = () -> {
+                String address = Playlist.resolve("", url.getText().toString().trim());
+                if (address.isEmpty()) {
+                    url.setError("Введите ссылку HTTP или HTTPS");
+                    return;
+                }
+                dialog.dismiss();
+                if (guideLink) updateManualGuide(address);
+                else {
+                    selectTab(SOURCES);
+                    fetchPlaylist(address, false);
+                }
+            };
+            positive.setOnClickListener(v -> submit.run());
+            url.setOnEditorActionListener((view, action, event) -> {
+                if (action == EditorInfo.IME_ACTION_DONE) { submit.run(); return true; }
+                return false;
+            });
+        });
+        dialog.show();
+    }
+
+    private void updateManualGuide(String address) {
+        store.setManualGuide(address);
+        startGuide(false);
+        if (catalog == null || catalog.playlist.channels.isEmpty()) render(true);
+    }
+
+    private void chooseFile() {
+        if (catalogWorking) return;
+        Intent picker = new Intent(Intent.ACTION_OPEN_DOCUMENT).setType("*/*").addCategory(Intent.CATEGORY_OPENABLE);
+        try {
+            startActivityForResult(picker, FILE_PICKER);
+        } catch (android.content.ActivityNotFoundException ignored) {
+            Toast.makeText(this, "На устройстве нет приложения для выбора файлов.", Toast.LENGTH_LONG).show();
+        }
+    }
+
+    @Override protected void onActivityResult(int requestCode, int resultCode, Intent result) {
+        super.onActivityResult(requestCode, resultCode, result);
+        if (requestCode != FILE_PICKER || resultCode != RESULT_OK || result == null || result.getData() == null || catalogWorking) return;
+        Uri uri = result.getData();
+        Store.Source previous = savedSource;
+        selectTab(SOURCES);
+        catalogWorking = true;
+        sourceError = "";
+        render(false);
+        runCatalog(() -> store.importFile(uri, fileName(uri), previous), false, false);
+    }
+
+    private String fileName(Uri uri) {
+        try (Cursor cursor = getContentResolver().query(uri, new String[]{OpenableColumns.DISPLAY_NAME}, null, null, null)) {
+            if (cursor != null && cursor.moveToFirst() && !cursor.isNull(0)) return cursor.getString(0);
+        } catch (IllegalArgumentException | SecurityException ignored) { }
+        return "Локальный плейлист";
+    }
+
+    private void confirmRemoval() {
+        new AlertDialog.Builder(this).setTitle("Удалить плейлист?")
+                .setMessage("Список каналов, фильмов и сериалов будет удалён с этого устройства.")
+                .setNegativeButton("Отмена", null).setPositiveButton("Удалить", (dialog, button) -> removePlaylist()).show();
+    }
+
+    private void removePlaylist() {
+        if (catalogWorking) return;
+        Store.Source removing = savedSource;
+        catalogWorking = true;
+        guideGeneration++;
+        guideWorking = false;
+        render(true);
+        catalogWorker.execute(() -> {
+            try {
+                store.remove(removing);
+                runOnUiThread(() -> {
+                    if (isDestroyed()) return;
+                    savedSource = null;
+                    catalog = null;
+                    guide = new Guide();
+                    airingGuide = null;
+                    airingPlaylist = null;
+                    airingEntries = new ArrayList<>();
+                    guideCards.submitList(null);
+                    movies.clear();
+                    series.clear();
+                    catalogWorking = false;
+                    sourceError = "";
+                    render(false);
+                });
+            } catch (IOException error) {
+                runOnUiThread(() -> {
+                    if (isDestroyed()) return;
+                    catalogWorking = false;
+                    sourceError = describe(error);
+                    render(true);
+                });
+            }
+        });
+    }
+
+    private void openShow(Show show) {
+        if (show.entries.size() == 1) {
+            play(show.lead);
+            return;
+        }
+        String[] episodes = new String[show.entries.size()];
+        for (int i = 0; i < episodes.length; i++) {
+            Playlist.Entry entry = show.entries.get(i);
+            episodes[i] = entry.episodeLabel.isEmpty() ? entry.title : entry.episodeLabel;
+        }
+        new AlertDialog.Builder(this).setTitle(show.title).setItems(episodes, (dialog, position) -> play(show.entries.get(position)))
+                .setNegativeButton("Закрыть", null).show();
+    }
+
+    private void play(Playlist.Entry entry) {
+        hideKeyboard();
+        Intent player = PlayerActivity.intent(this, entry);
+        if (entry.kind == Playlist.Kind.LIVE) {
+            Guide.Programme current = guide.current(entry, System.currentTimeMillis());
+            if (current != null) player.putExtra("description", current.title);
+        }
+        startActivity(player);
+    }
+
+    private void empty(String kind, String title, String detail, String action, Runnable listener) {
+        LinearLayout box = panel();
+        padding(box, 17, 18, 17, 18);
+        Ui.Icon icon = new Ui.Icon(this, kind, MINT, 23);
+        icon.setBackground(background(this, MINT_PANEL, 13, 0));
+        box.addView(icon, dp(this, 47), dp(this, 47));
+        gap(box, 13);
+        box.addView(text(this, title, 19, WHITE, 700), MATCH, WRAP);
+        gap(box, 8);
+        box.addView(text(this, detail, 14, SECONDARY, 400), MATCH, WRAP);
+        if (action != null) {
+            gap(box, 15);
+            box.addView(action(action, "chevron", true, listener), WRAP, dp(this, 45));
+        }
+        content.addView(box, MATCH, WRAP);
+    }
+
+    private void more(int total) {
+        if (total <= limit) return;
+        content.addView(action("Показать ещё", "plus", false, () -> {
+            limit += PAGE_SIZE;
+            render(true);
+        }), MATCH, dp(this, 46));
+    }
+
+    private View action(String label, String icon, boolean accent, Runnable listener) {
+        LinearLayout button = row(this);
+        button.setGravity(Gravity.CENTER);
+        int foreground = accent ? DARK_MINT : WHITE;
+        click(button, accent ? MINT : 0xff1d2c3a, 12, accent ? 0 : BORDER, listener);
+        button.setTag("action-" + label);
+        padding(button, 12, 4, 12, 4);
+        button.addView(new Ui.Icon(this, icon, foreground, 17), dp(this, 20), dp(this, 20));
+        gap(button, 7);
+        button.addView(text(this, label, 14, foreground, 700), WRAP, WRAP);
+        return button;
+    }
+
+    private View iconButton(String name, String description, Runnable listener) {
+        Ui.Icon button = new Ui.Icon(this, name, SECONDARY, 20);
+        button.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_YES);
+        button.setContentDescription(description);
+        button.setTag("icon-" + description);
+        click(button, NAV, 13, BORDER, listener);
+        return button;
+    }
+
+    private EditText field(String hint) {
+        EditText input = new EditText(this);
+        input.setSingleLine();
+        input.setTextColor(color(this, WHITE));
+        input.setHintTextColor(color(this, MUTED));
+        input.setTextSize(15);
+        input.setHint(hint);
+        input.setBackground(background(this, PANEL, 12, BORDER));
+        padding(input, 12, 4, 12, 4);
+        return input;
+    }
+
+    private ImageView picture(String url, ImageView.ScaleType scale) {
+        ImageView picture = new ImageView(this);
+        picture.setScaleType(scale);
+        picture.setVisibility(View.INVISIBLE);
+        picture.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        posters.load(url, picture);
+        return picture;
+    }
+
+    private static String initials(String title) {
+        String[] words = title.trim().split("\\s+", 3);
+        String first = words[0].isEmpty() ? "•" : new String(Character.toChars(words[0].codePointAt(0)));
+        String second = words.length < 2 ? "" : new String(Character.toChars(words[1].codePointAt(0)));
+        return (first + second).toUpperCase(RU);
+    }
+
+    private static String counted(int amount, String one, String few, String many) {
+        int lastTwo = amount % 100;
+        int last = amount % 10;
+        if (lastTwo >= 11 && lastTwo <= 14) return amount + " " + many;
+        if (last == 1) return amount + " " + one;
+        return amount + " " + (last >= 2 && last <= 4 ? few : many);
+    }
+
+    static String format(DateTimeFormatter formatter, long time) {
+        return formatter.format(Instant.ofEpochMilli(time).atZone(ZoneId.systemDefault()));
+    }
+
+    private static String describe(Exception error) {
+        if (error instanceof SocketTimeoutException) return "Источник отвечает слишком долго. Попробуйте ещё раз.";
+        if (error instanceof UnknownHostException) return "Источник недоступен. Проверьте ссылку и подключение.";
+        String message = error.getMessage();
+        if (message != null && message.matches("(?s).*[А-Яа-яЁё].*")) return message;
+        return "Не удалось загрузить плейлист. Проверьте источник и подключение.";
+    }
+}

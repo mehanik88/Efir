@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <attr name="efirDay" format="boolean" />
+    <style name="AppTheme" parent="android:style/Theme.Material.NoActionBar">
+        <item name="efirDay">false</item>
+        <item name="android:fontFamily">sans</item>
+        <item name="android:windowBackground">#0D141D</item>
+        <item name="android:colorAccent">#62EBC3</item>
+        <item name="android:statusBarColor">#0D141D</item>
+        <item name="android:navigationBarColor">#101923</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:windowLightNavigationBar">false</item>
+        <item name="android:windowActionModeOverlay">true</item>
+        <item name="android:windowSoftInputMode">adjustResize</item>
+    </style>
+    <style name="AppThemeDay" parent="android:style/Theme.Material.Light.NoActionBar">
+        <item name="efirDay">true</item>
+        <item name="android:fontFamily">sans</item>
+        <item name="android:windowBackground">#F3F7F9</item>
+        <item name="android:colorAccent">#08775F</item>
+        <item name="android:statusBarColor">#F3F7F9</item>
+        <item name="android:navigationBarColor">#E6EEF1</item>
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:windowLightNavigationBar">true</item>
+        <item name="android:windowActionModeOverlay">true</item>
+        <item name="android:windowSoftInputMode">adjustResize</item>
+    </style>
+</resources>

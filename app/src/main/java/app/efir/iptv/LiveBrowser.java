@@ -1,0 +1,227 @@
+package app.efir.iptv;
+
+import android.content.Context;
+import android.view.Gravity;
+import android.view.View;
+import android.view.ViewGroup;
+import android.widget.BaseAdapter;
+import android.widget.LinearLayout;
+import android.widget.ListView;
+import android.widget.TextView;
+
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.function.Consumer;
+import java.util.function.BiConsumer;
+
+import static app.efir.iptv.Ui.*;
+
+final class LiveBrowser {
+    static final class Group {
+        final String key, title;
+        final int count;
+
+        Group(String key, String title, int count) {
+            this.key = key;
+            this.title = title;
+            this.count = count;
+        }
+    }
+
+    static List<Group> groups(List<Playlist.Entry> channels) {
+        Map<String, Integer> counts = new LinkedHashMap<>();
+        for (Playlist.Entry channel : channels) counts.merge(channel.group, 1, Integer::sum);
+        List<Group> result = new ArrayList<>();
+        result.add(new Group(null, "Все каналы", channels.size()));
+        for (Map.Entry<String, Integer> entry : counts.entrySet()) {
+            String key = entry.getKey();
+            result.add(new Group(key, key.isEmpty() ? "Без группы" : key, entry.getValue()));
+        }
+        return result;
+    }
+
+    static String channelKey(Playlist.Entry channel) { return Guide.key(channel) + "\n" + channel.group; }
+
+    private final Context context;
+    private final Rows<Group> groupRows;
+    private final Rows<Playlist.Entry> channelRows;
+    private final Rows<Guide.Programme> programmeRows;
+    private final LinearLayout root;
+    private final TextView channelTitle, guideStatus;
+    private final View watch, refresh;
+    private Guide guide = new Guide();
+    private long now;
+    private Playlist.Entry selected;
+
+    LiveBrowser(Context context, Consumer<String> selectGroup, Consumer<Playlist.Entry> selectChannel,
+                Consumer<Playlist.Entry> play, BiConsumer<Playlist.Entry, Guide.Programme> showProgramme, Runnable refreshGuide) {
+        this.context = context;
+        root = row(context);
+        root.setGravity(Gravity.TOP);
+        root.setLayoutDirection(View.LAYOUT_DIRECTION_LTR);
+        padding(root, 12, 4, 12, 8);
+        groupRows = new Rows<>(group -> group.title, group -> Integer.toString(group.count), false);
+        channelRows = new Rows<>(channel -> channel.title, channel -> {
+            Guide.Programme programme = guide.current(channel, now);
+            return programme == null ? "" : programme.title;
+        }, false);
+        programmeRows = new Rows<>(programme -> {
+            String time = MainActivity.format(MainActivity.CLOCK, programme.start) + "–" + MainActivity.format(MainActivity.CLOCK, programme.end);
+            return (programme.isOn(now) ? "Сейчас · " : MainActivity.format(MainActivity.SHORT_DATE, programme.start) + " · ")
+                    + time + "\n" + programme.title;
+        }, programme -> programme.info.description, true);
+
+        LinearLayout groups = pane(22);
+        heading(groups, "Группы");
+        addList(groups, groupRows, group -> selectGroup.accept(group.key));
+        gap(root, 8);
+        LinearLayout channels = pane(30);
+        heading(channels, "Каналы");
+        addList(channels, channelRows, selectChannel);
+        gap(root, 8);
+        LinearLayout schedule = pane(48);
+        LinearLayout top = row(context);
+        padding(top, 12, 3, 5, 0);
+        top.addView(text(context, "Телегид", 16, WHITE, 700), new LinearLayout.LayoutParams(0, WRAP, 1));
+        refresh = icon("refresh", "Обновить программу передач", refreshGuide);
+        top.addView(refresh, dp(context, 44), dp(context, 44));
+        gap(top, 5);
+        watch = icon("play", "Смотреть выбранный канал", () -> { if (selected != null) play.accept(selected); });
+        top.addView(watch, dp(context, 44), dp(context, 44));
+        schedule.addView(top, MATCH, WRAP);
+        channelTitle = text(context, "", 15, MINT, 700);
+        channelTitle.setMaxLines(2);
+        padding(channelTitle, 12, 5, 8, 8);
+        schedule.addView(channelTitle, MATCH, WRAP);
+        guideStatus = text(context, "", 13, SECONDARY, 400);
+        padding(guideStatus, 12, 8, 12, 12);
+        schedule.addView(guideStatus, MATCH, WRAP);
+        addList(schedule, programmeRows, programme -> {
+            if (selected != null) showProgramme.accept(selected, programme);
+        });
+    }
+
+    View view() { return root; }
+
+    void show(List<Group> groups, int groupIndex, List<Playlist.Entry> channels, int channelIndex, Guide guide,
+              long now, boolean loading) {
+        this.guide = guide;
+        this.now = now;
+        Playlist.Entry next = channelIndex < 0 ? null : channels.get(channelIndex);
+        boolean changed = next != selected;
+        selected = next;
+        groupRows.set(groups, groupIndex, false);
+        channelRows.set(channels, channelIndex, true);
+        List<Guide.Programme> upcoming = new ArrayList<>();
+        if (selected != null) {
+            for (Guide.Programme programme : guide.schedule(selected)) if (programme.end > now) upcoming.add(programme);
+        }
+        programmeRows.set(upcoming, -1, true);
+        if (changed) programmeRows.list.setSelection(0);
+        if (channelIndex >= 0 && (channelIndex < channelRows.list.getFirstVisiblePosition()
+                || channelIndex > channelRows.list.getLastVisiblePosition())) channelRows.list.setSelection(channelIndex);
+        channelTitle.setText(selected == null ? "Выберите канал" : selected.title);
+        watch.setVisibility(selected == null ? View.GONE : View.VISIBLE);
+        refresh.setEnabled(!loading);
+        refresh.setAlpha(loading ? .45f : 1f);
+        guideStatus.setVisibility(upcoming.isEmpty() ? View.VISIBLE : View.GONE);
+        guideStatus.setText(loading ? "Ищем программу передач…" : selected == null ? "В этой подборке нет каналов"
+                : "Расписание для канала пока недоступно");
+    }
+
+    private LinearLayout pane(float weight) {
+        LinearLayout pane = column(context);
+        pane.setBackground(background(context, PANEL, 15, BORDER));
+        root.addView(pane, new LinearLayout.LayoutParams(0, MATCH, weight));
+        return pane;
+    }
+
+    private void heading(LinearLayout pane, String title) {
+        TextView heading = text(context, title, 16, WHITE, 700);
+        heading.setGravity(Gravity.CENTER_VERTICAL);
+        padding(heading, 12, 0, 10, 0);
+        pane.addView(heading, MATCH, dp(context, 45));
+    }
+
+    private <T> void addList(LinearLayout pane, Rows<T> adapter, Consumer<T> select) {
+        ListView list = new ListView(context);
+        list.setDivider(null);
+        list.setDividerHeight(dp(context, 3));
+        list.setSelector(background(context, android.graphics.Color.TRANSPARENT, 9, MINT));
+        list.setDrawSelectorOnTop(true);
+        list.setOnItemClickListener((parent, view, position, id) -> select.accept(adapter.getItem(position)));
+        list.setAdapter(adapter);
+        adapter.list = list;
+        pane.addView(list, new LinearLayout.LayoutParams(MATCH, 0, 1));
+    }
+
+    private View icon(String kind, String title, Runnable callback) {
+        Ui.Icon button = new Ui.Icon(context, kind, MINT, 21);
+        button.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_YES);
+        button.setContentDescription(title);
+        click(button, MINT_PANEL, 10, BORDER, callback);
+        return button;
+    }
+
+    private final class Rows<T> extends BaseAdapter {
+        private final java.util.function.Function<T, String> title, detail;
+        private final boolean expanded;
+        private List<T> items = Collections.emptyList();
+        private int selected = -1;
+        private ListView list;
+
+        Rows(java.util.function.Function<T, String> title, java.util.function.Function<T, String> detail, boolean expanded) {
+            this.title = title;
+            this.detail = detail;
+            this.expanded = expanded;
+        }
+
+        void set(List<T> next, int selected, boolean refresh) {
+            if (!refresh && this.selected == selected && items.equals(next)) return;
+            this.items = next;
+            this.selected = selected;
+            notifyDataSetChanged();
+        }
+
+        @Override public int getCount() { return items.size(); }
+        @Override public T getItem(int position) { return items.get(position); }
+        @Override public long getItemId(int position) { return position; }
+
+        @Override public View getView(int position, View recycled, ViewGroup parent) {
+            Lines lines;
+            if (recycled == null) {
+                LinearLayout item = column(context);
+                item.setGravity(Gravity.CENTER_VERTICAL);
+                item.setMinimumHeight(dp(context, 49));
+                padding(item, 10, 7, 9, 7);
+                TextView head = text(context, "", 14, WHITE, 700);
+                head.setMaxLines(3);
+                head.setEllipsize(android.text.TextUtils.TruncateAt.END);
+                item.addView(head, MATCH, WRAP);
+                TextView body = text(context, "", 12, SECONDARY, 400);
+                body.setMaxLines(expanded ? 5 : 2);
+                body.setEllipsize(android.text.TextUtils.TruncateAt.END);
+                padding(body, 0, 4, 0, 0);
+                item.addView(body, MATCH, WRAP);
+                lines = new Lines(item, head, body);
+                item.setTag(lines);
+            } else lines = (Lines) recycled.getTag();
+            T item = getItem(position);
+            lines.head.setText(title.apply(item));
+            String sub = detail.apply(item);
+            lines.body.setText(sub);
+            lines.body.setVisibility(sub.isEmpty() ? View.GONE : View.VISIBLE);
+            lines.root.setBackground(position == selected ? background(context, MINT_PANEL, 9, BORDER) : null);
+            return lines.root;
+        }
+    }
+
+    private static final class Lines {
+        final View root;
+        final TextView head, body;
+        Lines(View root, TextView head, TextView body) { this.root = root; this.head = head; this.body = body; }
+    }
+}

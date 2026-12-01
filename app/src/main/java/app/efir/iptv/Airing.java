@@ -1,0 +1,210 @@
+package app.efir.iptv;
+
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.List;
+import java.util.Locale;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+
+final class Airing {
+    static final int TIME_INTERVAL_MINUTES = 30;
+    private static final long TIME_INTERVAL = TIME_INTERVAL_MINUTES * 60_000L;
+    enum Kind { FILM, SERIES, OTHER }
+
+    enum Sort {
+        NEWEST("Только начались"), LONGEST("Дольше в эфире"), ENDING("Скоро закончатся"),
+        IMDB("Рейтинг IMDb"), KINOPOISK("Рейтинг Кинопоиска");
+
+        final String label;
+
+        Sort(String label) { this.label = label; }
+
+        double score(Info info) { return this == IMDB ? info.imdb : info.kp; }
+    }
+
+    private static final String SERIES_PREFIX = "(?:т\\s*[./]\\s*с|сериал|телесериал|мультсериал|д\\s*[./]\\s*с|м\\s*[./]\\s*с|tv series)";
+    private static final String FILM_PREFIX = "(?:[хдм]\\s*[./]\\s*ф|художественный фильм|документальный фильм|мультфильм|кинофильм|фильм|feature film|movie)";
+    private static final Pattern LEADING_SERIES = Pattern.compile("(?iu)^" + SERIES_PREFIX + "(?=[.\\s:«\"—-]|$)");
+    private static final Pattern LEADING_FILM = Pattern.compile("(?iu)^" + FILM_PREFIX + "(?=[.\\s:«\"—-]|$)");
+    private static final Pattern EPISODE = Pattern.compile("(?iu)(?:\\bS\\d{1,3}[ ._-]*E\\d{1,4}\\b|\\b\\d{1,3}x\\d{1,4}\\b|(?:^|[,.\\s\\-–])(?:сезон|серия|эпизод)\\s*\\d|\\d+[-яй ]+\\s*(?:серия|эпизод)\\b)");
+    private static final Pattern EPISODE_SUFFIX = Pattern.compile("[│┊|]\\s*\\d{1,5}\\s*$");
+    private static final Pattern GENRE_SERIES = Pattern.compile("(?iu)(?:телесериал|мультсериал|(?<![а-яa-z])сериал(?:ы|ьные)?(?![а-яa-z])|(?<![a-z])(?:tv series|series|soap opera)(?![a-z]))");
+    private static final Pattern GENRE_FILM = Pattern.compile("(?iu)(?:кино(?:фильм|театр|зал)?|мультфильм|(?<![а-яa-z])фильм(?:ы|ов)?(?![а-яa-z])|(?<![a-z])(?:movies?|films?|cinema)(?![a-z]))");
+    private static final Pattern NON_FICTION = Pattern.compile("(?iu)(?:новости|новост[ин]|телемагазин|реклама|профилактика|перерыв|инфоканал|концерт|спорт|ток-шоу|(?<![a-z])(?:news|sports?|shopping|talk show)(?![a-z]))");
+    private static final Pattern YEAR = Pattern.compile("(?:^|\\(|\\[|,\\s*)(18[89]\\d|19\\d\\d|20\\d\\d)(?:\\s*(?:г\\.?|год))?(?=\\)|\\]|$)");
+    private static final Pattern IMDB_ID = Pattern.compile("(?i)\\btt[0-9]{5,12}\\b");
+    private static final Pattern KP_ID = Pattern.compile("(?:/(?:film|series)/)?([0-9]{1,10})/?$");
+
+    static final class Info {
+        final Kind kind;
+        final String name, description, poster, imdbId, kpId, source, originalTitle;
+        final int year;
+        final double imdb, kp;
+        private String lookupKey;
+
+        Info(Kind kind, String name, String description, String poster, int year, String imdbId,
+             String kpId, double imdb, double kp, String source) {
+            this(kind, name, description, poster, year, imdbId, kpId, imdb, kp, source, "");
+        }
+
+        private Info(Kind kind, String name, String description, String poster, int year, String imdbId,
+                     String kpId, double imdb, double kp, String source, String originalTitle) {
+            this.kind = kind;
+            this.name = name;
+            this.description = description;
+            this.poster = poster;
+            this.year = year;
+            this.imdbId = imdbId;
+            this.kpId = kpId;
+            this.imdb = imdb;
+            this.kp = kp;
+            this.source = source;
+            this.originalTitle = originalTitle;
+        }
+
+        Info withKind(Kind value) {
+            return new Info(value, name, description, poster, year, imdbId, kpId, imdb, kp, source, originalTitle);
+        }
+
+        Info fill(Info fallback) {
+            return new Info(kind == Kind.OTHER ? fallback.kind : kind, prefer(name, fallback.name),
+                    prefer(description, fallback.description), prefer(poster, fallback.poster), year > 0 ? year : fallback.year,
+                    prefer(imdbId, fallback.imdbId), prefer(kpId, fallback.kpId), imdb > 0 ? imdb : fallback.imdb,
+                    kp > 0 ? kp : fallback.kp,
+                    source.isEmpty() && (description.isEmpty() || poster.isEmpty()) ? fallback.source : source,
+                    prefer(originalTitle, fallback.originalTitle));
+        }
+
+        Info withPoster(String value) {
+            return new Info(kind, name, description, value, year, imdbId, kpId, imdb, kp, source, originalTitle);
+        }
+
+        Info withRatings(double imdb, double kp) {
+            return new Info(kind, name, description, poster, year, imdbId, kpId, imdb, kp, source, originalTitle);
+        }
+
+        Info withOriginalTitle(String value) {
+            return value.isEmpty() || normalizedTitle(value).equals(normalizedTitle(name)) ? this
+                    : new Info(kind, name, description, poster, year, imdbId, kpId, imdb, kp, source, value);
+        }
+
+        String lookupKey() {
+            if (lookupKey == null) lookupKey = normalizedTitle(name) + "\n" + year + "\n" + kind + "\n" + imdbId + "\n" + kpId + (originalTitle.isEmpty() ? "" : "\n" + normalizedTitle(originalTitle));
+            return lookupKey;
+        }
+    }
+
+    static final class Entry {
+        final Playlist.Entry channel;
+        final Guide.Programme programme;
+        final Info info, original;
+
+        Entry(Playlist.Entry channel, Guide.Programme programme, Info info) {
+            this(channel, programme, info, info);
+        }
+
+        private Entry(Playlist.Entry channel, Guide.Programme programme, Info info, Info original) {
+            this.channel = channel;
+            this.programme = programme;
+            this.info = info;
+            this.original = original;
+        }
+
+        Entry withInfo(Info updated) { return new Entry(channel, programme, updated, original); }
+
+        String rowKey() { return Guide.key(channel) + "\n" + programme.start; }
+    }
+
+    static List<Entry> current(Guide guide, List<Playlist.Entry> channels, long now) {
+        List<Entry> result = new ArrayList<>();
+        for (Playlist.Entry channel : channels) {
+            Guide.Programme programme = guide.current(channel, now);
+            if (programme == null) continue;
+            Info info = describe(channel, programme);
+            if (info.kind != Kind.OTHER) result.add(new Entry(channel, programme, info));
+        }
+        return result;
+    }
+
+    static Info describe(Playlist.Entry channel, Guide.Programme programme) {
+        Info info = programme.info;
+        if (info.kind == Kind.OTHER && programme.end - programme.start >= 20 * 60_000L && !NON_FICTION.matcher(info.name).find()) {
+            Kind inferred = category(channel.group, false);
+            if (inferred != Kind.OTHER) return info.withKind(inferred);
+        }
+        return info;
+    }
+
+    static Comparator<Entry> order(Sort time, Sort source, long now) {
+        Comparator<Entry> newest = Comparator.comparingLong((Entry entry) -> entry.programme.start).reversed();
+        Comparator<Entry> byTime = time == Sort.LONGEST ? Comparator.comparingLong(entry -> entry.programme.start)
+                : time == Sort.ENDING ? Comparator.comparingLong(entry -> entry.programme.end) : newest;
+        return Comparator.comparingLong((Entry entry) -> {
+                    if (time == Sort.ENDING) return (entry.programme.end - now) / TIME_INTERVAL;
+                    long elapsed = (now - entry.programme.start) / TIME_INTERVAL;
+                    return time == Sort.LONGEST ? -elapsed : elapsed;
+                }).thenComparing(Comparator.comparingDouble((Entry entry) -> source.score(entry.info)).reversed())
+                .thenComparing(byTime).thenComparing(newest)
+                .thenComparing(entry -> entry.info.name, String.CASE_INSENSITIVE_ORDER)
+                .thenComparing(entry -> entry.channel.title, String.CASE_INSENSITIVE_ORDER);
+    }
+
+    static Info describe(String title, String categories, boolean episodic, String description, String poster,
+                         int year, String imdbId, String kpId, double imdb, double kp) {
+        Kind kind = category(categories, true);
+        boolean suffixEpisode = EPISODE_SUFFIX.matcher(title).find();
+        if (LEADING_SERIES.matcher(title).find() || (!NON_FICTION.matcher(categories + " " + title).find()
+                && (suffixEpisode || (kind == Kind.OTHER && (EPISODE.matcher(title).find() || episodic))))) kind = Kind.SERIES;
+        else if (kind == Kind.OTHER && LEADING_FILM.matcher(title).find()) kind = Kind.FILM;
+        String name = LEADING_FILM.matcher(LEADING_SERIES.matcher(title).replaceFirst("")).replaceFirst("")
+                .replaceFirst("^[\\s.:'\"«—–-]+", "");
+        if (kind == Kind.SERIES) name = EPISODE.split(name.split("[│┊|]", 2)[0], 2)[0].replaceFirst("[\\s.,:—–(-]+$", "");
+        Matcher yearInTitle = YEAR.matcher(name);
+        if (yearInTitle.find()) {
+            if (year == 0) year = Integer.parseInt(yearInTitle.group(1));
+            name = name.substring(0, yearInTitle.start()).trim();
+        }
+        name = name.replaceAll("^[\\s'\"«“]+|[\\s'\"»”]+$", "");
+        String summary = kind == Kind.OTHER && description.length() > 350 ? description.substring(0, 350) : description;
+        return new Info(kind, name.isEmpty() ? title : name, summary, poster, year, imdbId, kpId, imdb, kp, "");
+    }
+
+    static String normalizedTitle(String name) {
+        return Playlist.searchKey(name).replaceAll("[^\\p{L}\\p{N}]+", " ").trim();
+    }
+
+    static String imdbId(String value) {
+        Matcher id = IMDB_ID.matcher(value);
+        return id.find() ? id.group().toLowerCase(Locale.ROOT) : "";
+    }
+
+    static String kpId(String value) {
+        Matcher id = KP_ID.matcher(value.trim());
+        return id.find() ? id.group(1) : "";
+    }
+
+    static int year(String value) {
+        if (value.length() < 4 || !value.substring(0, 4).matches("(?:18|19|20)[0-9]{2}")) return 0;
+        return Integer.parseInt(value.substring(0, 4));
+    }
+
+    static double rating(String value) {
+        try {
+            String[] parts = value.trim().replace(',', '.').split("/", 2);
+            double score = Double.parseDouble(parts[0].trim());
+            if (parts.length == 2) score = score * 10 / Double.parseDouble(parts[1].trim());
+            return score > 0 && score <= 10 ? score : 0;
+        } catch (NumberFormatException ignored) {
+            return 0;
+        }
+    }
+
+    private static Kind category(String value, boolean excludeOther) {
+        if (GENRE_SERIES.matcher(value).find()) return Kind.SERIES;
+        if (GENRE_FILM.matcher(value).find() && (!excludeOther || !NON_FICTION.matcher(value).find())) return Kind.FILM;
+        return Kind.OTHER;
+    }
+
+    private static String prefer(String first, String fallback) { return first.isEmpty() ? fallback : first; }
+}

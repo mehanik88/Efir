@@ -1,0 +1,84 @@
+package app.efir.iptv;
+
+import java.io.BufferedInputStream;
+import java.io.FilterInputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.util.zip.GZIPInputStream;
+
+final class Network {
+    static final String AGENT = "EfirIPTV/1.2 (Android application)";
+
+    static final class Response implements AutoCloseable {
+        private final HttpURLConnection connection;
+        final InputStream input;
+        final String url;
+
+        Response(HttpURLConnection connection, InputStream input) {
+            this.connection = connection;
+            this.input = input;
+            this.url = connection.getURL().toExternalForm();
+        }
+
+        @Override public void close() throws IOException {
+            try { input.close(); } finally { connection.disconnect(); }
+        }
+    }
+
+    static Response open(String address, long limit, int timeout, String accept) throws IOException {
+        for (int redirects = 0; redirects < 6; redirects++) {
+            HttpURLConnection connection = (HttpURLConnection) new URL(address).openConnection();
+            connection.setInstanceFollowRedirects(false);
+            connection.setConnectTimeout(timeout);
+            connection.setReadTimeout(timeout);
+            connection.setRequestProperty("User-Agent", AGENT);
+            connection.setRequestProperty("Accept", accept);
+            boolean success = false;
+            try {
+                int status = connection.getResponseCode();
+                if (status == 301 || status == 302 || status == 303 || status == 307 || status == 308) {
+                    String next = Playlist.resolve(address, connection.getHeaderField("Location"));
+                    if (next.isEmpty()) throw new IOException("Некорректный адрес перенаправления.");
+                    address = next;
+                    continue;
+                }
+                if (status < 200 || status >= 300) throw new IOException("Источник вернул HTTP " + status + ".");
+                InputStream stream = decoded(connection.getInputStream(), limit);
+                success = true;
+                return new Response(connection, stream);
+            } finally {
+                if (!success) connection.disconnect();
+            }
+        }
+        throw new IOException("Слишком много перенаправлений.");
+    }
+
+    static InputStream decoded(InputStream source, long limit) throws IOException {
+        BufferedInputStream stream = new BufferedInputStream(source);
+        try {
+            stream.mark(2);
+            int first = stream.read(), second = stream.read();
+            stream.reset();
+            return new FilterInputStream(first == 0x1f && second == 0x8b ? new GZIPInputStream(stream) : stream) {
+                private long remaining = limit;
+
+                @Override public int read() throws IOException {
+                    int byteRead = in.read();
+                    if (byteRead >= 0 && --remaining < 0) throw new IOException("Источник превышает допустимый размер.");
+                    return byteRead;
+                }
+
+                @Override public int read(byte[] bytes, int offset, int length) throws IOException {
+                    int count = in.read(bytes, offset, (int) Math.min(length, remaining + 1));
+                    if (count > 0 && (remaining -= count) < 0) throw new IOException("Источник превышает допустимый размер.");
+                    return count;
+                }
+            };
+        } catch (IOException e) {
+            stream.close();
+            throw e;
+        }
+    }
+}

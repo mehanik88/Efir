@@ -1,0 +1,389 @@
+package app.efir.iptv;
+
+import android.content.Context;
+import android.content.SharedPreferences;
+import android.net.Uri;
+import android.util.AtomicFile;
+
+import org.json.JSONArray;
+import org.json.JSONException;
+import org.json.JSONObject;
+
+import java.io.BufferedInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
+import java.util.UUID;
+import java.util.function.BooleanSupplier;
+
+final class Store {
+    private static final int GUIDE_CACHE_VERSION = 5;
+    private static final long PLAYLIST_LIMIT = 40L * 1024 * 1024;
+    private static final long GUIDE_LIMIT = 256L * 1024 * 1024;
+    private static final long EPG_ONE_LIMIT = 512L * 1024 * 1024;
+    private static final long EPG_ONE_CACHE_AGE = 12 * 3_600_000L;
+    private static final String EPG_ONE = "https://cdn.epg.one/edem.xml.gz";
+    private static final String IPTVX = "https://iptvx.one/epg/epg.xml.gz";
+    private static final String EPG_PW = "https://epg.pw/xmltv/epg_";
+    private static final String EPG_SHARE = "https://epgshare01.online/epgshare01/epg_ripper_";
+    private final Context context;
+    private final SharedPreferences preferences;
+    private final File directory;
+
+    enum GuideRefresh {
+        HOURLY(1, "Каждый час"), FOUR_HOURS(4, "Каждые 4 часа"), TWELVE_HOURS(12, "Каждые 12 часов"),
+        DAILY(24, "Раз в сутки"), MANUAL(0, "Вручную");
+
+        final long interval;
+        final String label;
+
+        GuideRefresh(int hours, String label) {
+            interval = hours * 3_600_000L;
+            this.label = label;
+        }
+
+        boolean due(long checkedAt, long now) {
+            return interval > 0 && (checkedAt == 0 || now - checkedAt >= interval);
+        }
+    }
+
+    static final class Source {
+        final String id;
+        final String address;
+        final String base;
+        final String file;
+        final String name;
+        final long updatedAt;
+
+        Source(String id, String address, String base, String file, String name, long updatedAt) {
+            this.id = id;
+            this.address = address;
+            this.base = base;
+            this.file = file;
+            this.name = name;
+            this.updatedAt = updatedAt;
+        }
+
+        boolean isRemote() { return !address.isEmpty(); }
+    }
+
+    static final class Catalog {
+        final Source source;
+        final Playlist playlist;
+
+        Catalog(Source source, Playlist playlist) {
+            this.source = source;
+            this.playlist = playlist;
+        }
+    }
+
+    static final class SavedGuide {
+        final Guide guide;
+        final long checkedAt;
+
+        SavedGuide(Guide guide, long checkedAt) {
+            this.guide = guide;
+            this.checkedAt = checkedAt;
+        }
+    }
+
+    Store(Context context) {
+        this.context = context.getApplicationContext();
+        preferences = this.context.getSharedPreferences("sources", Context.MODE_PRIVATE);
+        directory = this.context.getFilesDir();
+    }
+
+    String theme() { return preferences.getString("theme", "night"); }
+    int videoScale() { return preferences.getInt("video_scale", 0); }
+    int airingTimeOrder() {
+        int legacy = preferences.getInt("airing_sort", 0);
+        return preferences.getInt("airing_time_order", legacy >= 0 && legacy <= 2 ? legacy : 0);
+    }
+
+    int airingRatingSource() {
+        return preferences.getInt("airing_rating_source", preferences.getInt("airing_sort", 0) == 4 ? 4 : 3);
+    }
+
+    void setTheme(String theme) { preferences.edit().putString("theme", theme).apply(); }
+    void setVideoScale(int mode) { preferences.edit().putInt("video_scale", mode).apply(); }
+    void setAiringTimeOrder(Airing.Sort time) { preferences.edit().putInt("airing_time_order", time.ordinal()).apply(); }
+    void setAiringRatingSource(Airing.Sort source) { preferences.edit().putInt("airing_rating_source", source.ordinal()).apply(); }
+
+    boolean findPublicGuide() { return preferences.getBoolean("public_guide", true); }
+    String manualGuide() { return preferences.getString("manual_guide", ""); }
+
+    GuideRefresh guideRefresh() {
+        String value = preferences.getString("guide_refresh", GuideRefresh.FOUR_HOURS.name());
+        try { return GuideRefresh.valueOf(value); }
+        catch (IllegalArgumentException ignored) { return GuideRefresh.FOUR_HOURS; }
+    }
+
+    void setGuideRefresh(GuideRefresh refresh) {
+        preferences.edit().putString("guide_refresh", refresh.name()).apply();
+    }
+
+    void setFindPublicGuide(boolean enabled) {
+        preferences.edit().putBoolean("public_guide", enabled).apply();
+    }
+
+    void setManualGuide(String address) {
+        preferences.edit().putString("manual_guide", address).apply();
+    }
+
+    Source source() {
+        String id = preferences.getString("source_id", "");
+        if (id.isEmpty()) return null;
+        return new Source(id, preferences.getString("address", ""), preferences.getString("base", ""),
+                preferences.getString("playlist_file", ""), preferences.getString("name", ""),
+                preferences.getLong("updated_at", 0));
+    }
+
+    Catalog readCatalog(Source source) throws IOException {
+        try (InputStream input = new FileInputStream(new File(directory, source.file))) {
+            return new Catalog(source, Playlist.read(input, source.base));
+        }
+    }
+
+    Catalog fetch(String address, Source previous) throws IOException {
+        try (Network.Response response = Network.open(address, PLAYLIST_LIMIT, 12_000, "*/*")) {
+            String host = Uri.parse(address).getHost();
+            String id = previous != null && previous.address.equals(address) ? previous.id : UUID.randomUUID().toString();
+            return savePlaylist(id, address, response.url, host == null ? "Подписка M3U" : host, response.input, previous);
+        }
+    }
+
+    Catalog importFile(Uri uri, String name, Source previous) throws IOException {
+        InputStream input = context.getContentResolver().openInputStream(uri);
+        if (input == null) throw new IOException("Не удалось открыть выбранный файл.");
+        try (InputStream decoded = Network.decoded(input, PLAYLIST_LIMIT)) {
+            return savePlaylist(UUID.randomUUID().toString(), "", "", name, decoded, previous);
+        }
+    }
+
+    private Catalog savePlaylist(String id, String address, String base, String name, InputStream input, Source previous)
+            throws IOException {
+        File destination = File.createTempFile("playlist-", ".m3u", directory);
+        boolean saved = false;
+        try {
+            try (FileOutputStream output = new FileOutputStream(destination)) {
+                byte[] buffer = new byte[16384];
+                for (int count; (count = input.read(buffer)) != -1;) output.write(buffer, 0, count);
+                output.getFD().sync();
+            }
+            Source source = new Source(id, address, base, destination.getName(), name, System.currentTimeMillis());
+            Catalog catalog = readCatalog(source);
+            if (!preferences.edit().putString("source_id", source.id).putString("address", source.address)
+                    .putString("base", source.base).putString("playlist_file", source.file).putString("name", source.name)
+                    .putLong("updated_at", source.updatedAt).commit()) throw new IOException("Не удалось сохранить плейлист.");
+            saved = true;
+            if (previous != null) {
+                new File(directory, previous.file).delete();
+                if (!source.id.equals(previous.id)) {
+                    guideFile(previous).delete();
+                    epgOneFile(previous).delete();
+                }
+            }
+            return catalog;
+        } finally {
+            if (!saved) destination.delete();
+        }
+    }
+
+    synchronized void remove(Source source) throws IOException {
+        if (!preferences.edit().remove("source_id").remove("address").remove("base").remove("playlist_file")
+                .remove("name").remove("updated_at").commit()) throw new IOException("Не удалось удалить подписку.");
+        if (source != null) {
+            new File(directory, source.file).delete();
+            guideFile(source).delete();
+            epgOneFile(source).delete();
+        }
+    }
+
+    SavedGuide readGuide(Source source) {
+        return readGuide(guideFile(source));
+    }
+
+    private SavedGuide readGuide(AtomicFile file) {
+        Guide guide = new Guide();
+        try (InputStream input = new BufferedInputStream(file.openRead());
+             ByteArrayOutputStream buffer = new ByteArrayOutputStream()) {
+            byte[] chunk = new byte[16384];
+            for (int count; (count = input.read(chunk)) != -1;) {
+                if (buffer.size() + count > 48 * 1024 * 1024) return new SavedGuide(new Guide(), 0);
+                buffer.write(chunk, 0, count);
+            }
+            JSONObject stored = new JSONObject(new String(buffer.toByteArray(), StandardCharsets.UTF_8));
+            JSONObject programmes = stored.getJSONObject("programmes");
+            for (java.util.Iterator<String> keys = programmes.keys(); keys.hasNext();) {
+                String key = keys.next();
+                JSONArray rows = programmes.getJSONArray(key);
+                List<Guide.Programme> schedule = new ArrayList<>();
+                for (int i = 0; i < rows.length(); i++) {
+                    JSONArray item = rows.getJSONArray(i);
+                    String title = item.getString(2);
+                    JSONObject extra = item.optJSONObject(3);
+                    Guide.Programme programme = extra == null ? new Guide.Programme(item.getLong(0), item.getLong(1), title)
+                            : new Guide.Programme(item.getLong(0), item.getLong(1), title, new Airing.Info(
+                                    Airing.Kind.valueOf(extra.optString("kind", "OTHER")), extra.optString("name", title),
+                                    extra.optString("description"), extra.optString("poster"), extra.optInt("year"),
+                                    extra.optString("imdbId"), extra.optString("kpId"), extra.optDouble("imdb", 0),
+                                    extra.optDouble("kp", 0), "").withOriginalTitle(extra.optString("originalTitle")));
+                    schedule.add(programme);
+                }
+                guide.schedules.put(key, schedule);
+            }
+            return new SavedGuide(guide, stored.optInt("version") == GUIDE_CACHE_VERSION ? stored.getLong("checked") : 0);
+        } catch (IOException | JSONException | IllegalArgumentException ignored) {
+            return new SavedGuide(new Guide(), 0);
+        }
+    }
+
+    void saveGuide(Source source, Guide guide, long checkedAt) {
+        saveGuide(source, guideFile(source), guide, checkedAt);
+    }
+
+    private synchronized void saveGuide(Source source, AtomicFile file, Guide guide, long checkedAt) {
+        Source active = source();
+        if (active == null || !active.id.equals(source.id)) return;
+        FileOutputStream stream = null;
+        try {
+            JSONObject programmes = new JSONObject();
+            for (Map.Entry<String, List<Guide.Programme>> entry : guide.schedules.entrySet()) {
+                JSONArray rows = new JSONArray();
+                for (Guide.Programme programme : entry.getValue()) {
+                    Airing.Info info = programme.info;
+                    JSONArray row = new JSONArray().put(programme.start).put(programme.end).put(programme.title);
+                    if (info.kind != Airing.Kind.OTHER || !info.description.isEmpty() || !info.poster.isEmpty()
+                            || !info.imdbId.isEmpty() || !info.kpId.isEmpty() || info.imdb > 0 || info.kp > 0 || info.year > 0) {
+                        JSONObject extra = new JSONObject().put("kind", info.kind.name()).put("name", info.name);
+                        if (!info.description.isEmpty()) extra.put("description", info.description);
+                        if (!info.poster.isEmpty()) extra.put("poster", info.poster);
+                        if (info.year > 0) extra.put("year", info.year);
+                        if (!info.originalTitle.isEmpty()) extra.put("originalTitle", info.originalTitle);
+                        if (!info.imdbId.isEmpty()) extra.put("imdbId", info.imdbId);
+                        if (!info.kpId.isEmpty()) extra.put("kpId", info.kpId);
+                        if (info.imdb > 0) extra.put("imdb", info.imdb);
+                        if (info.kp > 0) extra.put("kp", info.kp);
+                        row.put(extra);
+                    }
+                    rows.put(row);
+                }
+                programmes.put(entry.getKey(), rows);
+            }
+            JSONObject saved = new JSONObject().put("version", GUIDE_CACHE_VERSION).put("checked", checkedAt).put("programmes", programmes);
+            stream = file.startWrite();
+            stream.write(saved.toString().getBytes(StandardCharsets.UTF_8));
+            file.finishWrite(stream);
+        } catch (JSONException | IOException ignored) {
+            if (stream != null) file.failWrite(stream);
+        }
+    }
+
+    private AtomicFile guideFile(Source source) {
+        return new AtomicFile(new File(directory, "guide-" + source.id + ".json"));
+    }
+
+    private AtomicFile epgOneFile(Source source) {
+        return new AtomicFile(new File(directory, "epg-one-" + source.id + ".json"));
+    }
+
+    Guide findGuide(Catalog catalog, String manual, boolean publicSources, long now, BooleanSupplier cancelled) {
+        Playlist playlist = catalog.playlist;
+        List<Playlist.Entry> channels = playlist.channels;
+        Guide guide = new Guide();
+        Set<String> providers = new LinkedHashSet<>();
+        if (!manual.isEmpty()) providers.add(manual);
+        providers.addAll(playlist.guides);
+        boolean hasIptvx = false, hasEpgOne = false;
+        for (String address : providers) {
+            if (cancelled.getAsBoolean()) return guide;
+            Guide loaded = downloadGuide(address, channels, now, true, cancelled);
+            if (loaded == null) continue;
+            guide.fillGaps(loaded, now);
+            if (hasHost(address, "iptvx.one")) hasIptvx = true;
+            Uri uri = Uri.parse(address);
+            String path = uri.getPath();
+            if (isEpgOne(address) && path != null && (path.endsWith("/edem.xml.gz") || path.endsWith("/epg.xml.gz")
+                    || path.endsWith("/epg2.xml.gz") || path.endsWith("/pp.xml.gz"))) hasEpgOne = true;
+        }
+        if (!publicSources) return guide;
+        for (String country : playlist.guideRegions()) {
+            if (cancelled.getAsBoolean()) break;
+            boolean covered = guide.covers(channels, now);
+            if (country.equals("RU")) {
+                if (!hasIptvx && (!covered || guide.lacksDetails(channels, now, false))) {
+                    mergePublicGuide(guide, IPTVX, channels, now, cancelled);
+                }
+                if (!hasEpgOne && !cancelled.getAsBoolean()
+                        && (!guide.covers(channels, now) || guide.lacksDetails(channels, now, true))) {
+                    boolean trustNumericIds = playlist.guides.stream().anyMatch(Store::isEpgOne)
+                            || hasHost(catalog.source.address, "ilook.tv");
+                    guide.fillGaps(epgOneSupplement(catalog, now, trustNumericIds, cancelled), now);
+                }
+            } else if (!covered && hasEpgShare(country)) {
+                String region = country.equals("GB") ? "UK1" : country.equals("US") ? "US2" : country + "1";
+                mergePublicGuide(guide, EPG_SHARE + region + ".xml.gz", channels, now, cancelled);
+            }
+            String fallback = EPG_PW + country + ".xml.gz";
+            if (!cancelled.getAsBoolean() && !guide.covers(channels, now) && hasEpgPw(country) && !providers.contains(fallback)) {
+                mergePublicGuide(guide, fallback, channels, now, cancelled);
+            }
+        }
+        return guide;
+    }
+
+    private Guide epgOneSupplement(Catalog catalog, long now, boolean trustNumericIds, BooleanSupplier cancelled) {
+        AtomicFile file = epgOneFile(catalog.source);
+        SavedGuide cached = readGuide(file);
+        if (cached.checkedAt >= catalog.source.updatedAt && now - cached.checkedAt < EPG_ONE_CACHE_AGE) return cached.guide;
+        Guide loaded = downloadGuide(EPG_ONE, catalog.playlist.channels, now, trustNumericIds, cancelled);
+        if (loaded == null) return cached.guide;
+        if (!cancelled.getAsBoolean()) saveGuide(catalog.source, file, loaded, now);
+        return loaded;
+    }
+
+    private static boolean hasHost(String address, String domain) {
+        String host = Uri.parse(address).getHost();
+        return host != null && (host.equalsIgnoreCase(domain) || host.toLowerCase(Locale.ROOT).endsWith("." + domain));
+    }
+
+    private static boolean isEpgOne(String address) {
+        return hasHost(address, "epg.one") || hasHost(address, "epg.it999.ru");
+    }
+
+    private static boolean hasEpgPw(String country) {
+        return !country.equals("BY") && !country.equals("KZ") && !country.equals("UA");
+    }
+
+    private static boolean hasEpgShare(String country) {
+        return country.equals("KZ") || country.equals("US") || country.equals("GB")
+                || country.equals("DE") || country.equals("FR") || country.equals("UA");
+    }
+
+    private static void mergePublicGuide(Guide guide, String address, List<Playlist.Entry> channels, long now, BooleanSupplier cancelled) {
+        Guide loaded = downloadGuide(address, channels, now, false, cancelled);
+        if (loaded != null) guide.fillGaps(loaded, now);
+    }
+
+    private static Guide downloadGuide(String address, List<Playlist.Entry> channels, long now,
+                                       boolean trustNumericIds, BooleanSupplier cancelled) {
+        if (cancelled.getAsBoolean()) return null;
+        long limit = isEpgOne(address) ? EPG_ONE_LIMIT : GUIDE_LIMIT;
+        try (Network.Response response = Network.open(address, limit, 7_000, "application/xml, */*")) {
+            Guide loaded = Guide.read(response.input, channels, now, response.url, trustNumericIds, cancelled);
+            return loaded.schedules.isEmpty() || cancelled.getAsBoolean() ? null : loaded;
+        } catch (IOException | org.xmlpull.v1.XmlPullParserException ignored) {
+            return null;
+        }
+    }
+}

@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="rating_from_guide">%1$s · из телегида</string>
+    <string name="channel_and_time">%1$s · %2$s</string>
+    <string name="programme_time">%1$s–%2$s</string>
+</resources>
