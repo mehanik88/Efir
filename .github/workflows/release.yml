@@ -3,19 +3,31 @@ name: Publish signed Android APK
 on:
   push:
     tags: ['v*']
+    branches: ['release/v*']
 
 permissions:
   contents: write
 
 concurrency:
-  group: release-${{ github.ref }}
+  group: efir-publish-release
   cancel-in-progress: false
 
 jobs:
   publish:
     runs-on: ubuntu-24.04
     steps:
+      - name: Resolve release tag
+        id: version
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME#release/}"
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          printf 'tag=%s\n' "$tag" >> "$GITHUB_OUTPUT"
+          printf 'RELEASE_TAG=%s\n' "$tag" >> "$GITHUB_ENV"
+
       - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ steps.version.outputs.tag }}
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -24,8 +36,7 @@ jobs:
       - name: Prepare release notes
         run: |
           set -euo pipefail
-          [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
-          version="${GITHUB_REF_NAME#v}"
+          version="${RELEASE_TAG#v}"
           notes="$RUNNER_TEMP/efir-release-notes.md"
           awk -v heading="## $version" '
             $0 == heading { found = 1; next }
@@ -34,10 +45,12 @@ jobs:
           ' docs/DEVELOPMENT.md > "$notes"
           grep -q '[^[:space:]]' "$notes"
 
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: 'platform-tools platforms;android-35 build-tools;35.0.0'
+
       - name: Build release APK
-        run: |
-          sdkmanager 'platforms;android-35' 'build-tools;35.0.0'
-          ./gradlew --no-daemon :app:assembleRelease
+        run: ./gradlew --no-daemon :app:assembleRelease
 
       - name: Sign and verify APK
         env:
@@ -53,7 +66,7 @@ jobs:
           printf '%s' "$EFIR_SIGNING_KEY_B64" | base64 --decode > "$keystore"
           unset EFIR_SIGNING_KEY_B64
           tools="$ANDROID_HOME/build-tools/35.0.0"
-          version="${GITHUB_REF_NAME#v}"
+          version="${RELEASE_TAG#v}"
           signed="$RUNNER_TEMP/Efir-$version.apk"
           "$tools/apksigner" sign --ks "$keystore" --ks-type PKCS12 \
             --ks-pass env:EFIR_SIGNING_PASSWORD --out "$signed" \
@@ -67,6 +80,6 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          version="${GITHUB_REF_NAME#v}"
-          gh release create "$GITHUB_REF_NAME" "$RUNNER_TEMP/Efir-$version.apk" \
+          version="${RELEASE_TAG#v}"
+          gh release create "$RELEASE_TAG" "$RUNNER_TEMP/Efir-$version.apk" \
             --verify-tag --title "Эфир $version" --notes-file "$RUNNER_TEMP/efir-release-notes.md"
