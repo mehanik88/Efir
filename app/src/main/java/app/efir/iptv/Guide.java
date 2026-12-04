@@ -52,6 +52,54 @@ final class Guide {
 
     final Map<String, List<Programme>> schedules = new HashMap<>();
 
+    private final Map<String, Airing.Info> titleIds = new HashMap<>();
+    private final Set<String> ambiguousTitles = new HashSet<>();
+
+    void indexTitles(List<Playlist.Entry> channels) {
+        titleIds.clear();
+        ambiguousTitles.clear();
+        for (Playlist.Entry channel : channels) {
+            for (Programme programme : schedule(channel)) {
+                Airing.Info info = Airing.describe(channel, programme);
+                if (info.kind == Airing.Kind.OTHER || info.imdbId.isEmpty() && info.kpId.isEmpty()) continue;
+                String key = titleKey(info);
+                if (info.year > 0) indexTitle(key + info.year, info);
+                if (info.description.length() >= 60) indexTitle(key + info.description, info);
+            }
+        }
+    }
+
+    private void indexTitle(String key, Airing.Info info) {
+        if (ambiguousTitles.contains(key)) return;
+        Airing.Info previous = titleIds.get(key);
+        if (previous != null && !compatibleIds(previous, info)) {
+            titleIds.remove(key);
+            ambiguousTitles.add(key);
+        } else titleIds.put(key, previous == null ? info : previous.fill(info));
+    }
+
+    Airing.Info metadata(Playlist.Entry channel, Programme programme) {
+        Airing.Info info = Airing.describe(channel, programme);
+        if (info.kind == Airing.Kind.OTHER || !info.imdbId.isEmpty() && !info.kpId.isEmpty()) return info;
+        String key = titleKey(info);
+        Airing.Info byDescription = info.description.length() >= 60 ? titleIds.get(key + info.description) : null;
+        Airing.Info byYear = info.year > 0 ? titleIds.get(key + info.year) : null;
+        if (byDescription != null && byYear != null && !compatibleIds(byDescription, byYear)) return info;
+        Airing.Info match = byDescription != null ? byDescription : byYear;
+        if (match == null || !compatibleIds(info, match)) return info;
+        if (info.year > 0 && match.year > 0 && info.year != match.year) return info;
+        return info.withIds(info.imdbId.isEmpty() ? match.imdbId : info.imdbId, info.kpId.isEmpty() ? match.kpId : info.kpId);
+    }
+
+    private static boolean compatibleIds(Airing.Info a, Airing.Info b) {
+        return (a.imdbId.isEmpty() || b.imdbId.isEmpty() || a.imdbId.equals(b.imdbId))
+                && (a.kpId.isEmpty() || b.kpId.isEmpty() || a.kpId.equals(b.kpId));
+    }
+
+    private static String titleKey(Airing.Info info) {
+        return info.kind + "\n" + Airing.normalizedTitle(info.name) + "\n";
+    }
+
     static String key(Playlist.Entry channel) {
         return channel.guideKey;
     }
@@ -278,6 +326,7 @@ final class Guide {
                     String value = parser.nextText();
                     if (system.contains("imdb")) imdbId = Airing.imdbId(value);
                     else if (system.contains("kinopoisk") || system.contains("кинопоиск")) kpId = Airing.kpId(value);
+                    else if (Airing.hasNumberedEpisode(value)) episodic = true;
                     else if (system.equals("xmltv_ns") && value.matches("\\s*\\d+(/\\d+)?\\s*\\.\\s*\\d+.*")) episodic = true;
                     break;
                 }
@@ -285,6 +334,7 @@ final class Guide {
                     String value = parser.nextText();
                     if (imdbId.isEmpty() && value.contains("imdb.com/")) imdbId = Airing.imdbId(value);
                     if (kpId.isEmpty() && value.contains("kinopoisk.ru/")) kpId = Airing.kpId(value);
+                    if (value.contains("kinopoisk.ru/series/")) episodic = true;
                     break;
                 }
                 case "star-rating":

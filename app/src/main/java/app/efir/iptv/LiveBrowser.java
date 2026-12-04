@@ -20,6 +20,7 @@ import java.util.function.BiConsumer;
 import static app.efir.iptv.Ui.*;
 
 final class LiveBrowser {
+    static final String RECENT = "\nrecent";
     static final class Group {
         final String key, title;
         final int count;
@@ -31,11 +32,12 @@ final class LiveBrowser {
         }
     }
 
-    static List<Group> groups(List<Playlist.Entry> channels) {
+    static List<Group> groups(List<Playlist.Entry> channels, int recentCount) {
         Map<String, Integer> counts = new LinkedHashMap<>();
         for (Playlist.Entry channel : channels) counts.merge(channel.group, 1, Integer::sum);
         List<Group> result = new ArrayList<>();
         result.add(new Group(null, "Все каналы", channels.size()));
+        result.add(new Group(RECENT, "Избранное", recentCount));
         for (Map.Entry<String, Integer> entry : counts.entrySet()) {
             String key = entry.getKey();
             result.add(new Group(key, key.isEmpty() ? "Без группы" : key, entry.getValue()));
@@ -86,9 +88,11 @@ final class LiveBrowser {
         LinearLayout top = row(context);
         padding(top, 12, 3, 5, 0);
         top.addView(text(context, "Телегид", 16, WHITE, 700), new LinearLayout.LayoutParams(0, WRAP, 1));
-        refresh = icon("refresh", "Обновить программу передач", refreshGuide);
-        top.addView(refresh, dp(context, 44), dp(context, 44));
-        gap(top, 5);
+        refresh = refreshGuide == null ? null : icon("refresh", "Обновить программу передач", refreshGuide);
+        if (refresh != null) {
+            top.addView(refresh, dp(context, 44), dp(context, 44));
+            gap(top, 5);
+        }
         watch = icon("play", "Смотреть выбранный канал", () -> { if (selected != null) play.accept(selected); });
         top.addView(watch, dp(context, 44), dp(context, 44));
         schedule.addView(top, MATCH, WRAP);
@@ -105,6 +109,19 @@ final class LiveBrowser {
     }
 
     View view() { return root; }
+
+    void focusChannel(int index) {
+        channelRows.list.requestFocus();
+        if (index >= 0) channelRows.list.setSelection(index);
+    }
+
+    void setPanelTransparency(int percent) {
+        int alpha = Math.round(255 * (100 - percent) / 100f);
+        for (int i = 0; i < root.getChildCount(); i++) {
+            View pane = root.getChildAt(i);
+            if (pane.getBackground() != null) pane.getBackground().mutate().setAlpha(alpha);
+        }
+    }
 
     void show(List<Group> groups, int groupIndex, List<Playlist.Entry> channels, int channelIndex, Guide guide,
               long now, boolean loading) {
@@ -125,8 +142,10 @@ final class LiveBrowser {
                 || channelIndex > channelRows.list.getLastVisiblePosition())) channelRows.list.setSelection(channelIndex);
         channelTitle.setText(selected == null ? "Выберите канал" : selected.title);
         watch.setVisibility(selected == null ? View.GONE : View.VISIBLE);
-        refresh.setEnabled(!loading);
-        refresh.setAlpha(loading ? .45f : 1f);
+        if (refresh != null) {
+            refresh.setEnabled(!loading);
+            refresh.setAlpha(loading ? .45f : 1f);
+        }
         guideStatus.setVisibility(upcoming.isEmpty() ? View.VISIBLE : View.GONE);
         guideStatus.setText(loading ? "Ищем программу передач…" : selected == null ? "В этой подборке нет каналов"
                 : "Расписание для канала пока недоступно");

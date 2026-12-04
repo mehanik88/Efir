@@ -3,4 +3,5 @@
     <string name="rating_from_guide">%1$s · из телегида</string>
     <string name="channel_and_time">%1$s · %2$s</string>
     <string name="programme_time">%1$s–%2$s</string>
+    <string name="percent_value">%1$d%%</string>
 </resources>

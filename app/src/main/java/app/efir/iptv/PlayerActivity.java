@@ -6,12 +6,15 @@ import android.content.res.Configuration;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.ActivityInfo;
+import android.content.pm.PackageManager;
 import android.graphics.Color;
 import android.graphics.Insets;
 import android.os.Build;
 import android.os.Bundle;
 import android.text.TextUtils;
 import android.view.Gravity;
+import android.view.KeyEvent;
+import android.view.ViewGroup;
 import android.view.View;
 import android.view.WindowInsets;
 import android.view.WindowInsetsController;
@@ -19,6 +22,7 @@ import android.view.WindowManager;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.TextView;
+import android.widget.Toast;
 
 import androidx.annotation.OptIn;
 import androidx.media3.common.AudioAttributes;
@@ -34,7 +38,13 @@ import androidx.media3.exoplayer.source.DefaultMediaSourceFactory;
 import androidx.media3.ui.AspectRatioFrameLayout;
 import androidx.media3.ui.PlayerView;
 
+import java.io.IOException;
+import java.util.ArrayList;
 import java.util.Collections;
+import java.util.List;
+import java.util.Objects;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.Locale;
 
 import static app.efir.iptv.Ui.*;
@@ -49,7 +59,16 @@ public final class PlayerActivity extends Activity {
     private PlayerView surface;
     private FrameLayout root;
     private LinearLayout header, footer, errorPanel, fullControls;
-    private TextView errorText;
+    private TextView errorText, title, fullTitle;
+    private LinearLayout layout, channelOverlay;
+    private LiveBrowser browser;
+    private Store.Catalog catalog;
+    private Guide guide = new Guide();
+    private final ExecutorService catalogWorker = Executors.newSingleThreadExecutor();
+    private List<Playlist.Entry> recentCycle = Collections.emptyList();
+    private String browserGroup;
+    private boolean loadingChannels, openChannelsWhenLoaded;
+    private int remoteKey = KeyEvent.KEYCODE_UNKNOWN;
     private String address, mimeType;
     private boolean live, fullScreen, forcedLandscape, compactLandscape, triedHls, playWhenReady = true;
     private int scale;
@@ -59,7 +78,8 @@ public final class PlayerActivity extends Activity {
         return new Intent(context, PlayerActivity.class).putExtra("title", entry.title)
                 .putExtra("description", entry.episodeLabel).putExtra("url", entry.url)
                 .putExtra("agent", entry.userAgent).putExtra("referer", entry.referer)
-                .putExtra("type", entry.type).putExtra("live", entry.kind == Playlist.Kind.LIVE);
+                .putExtra("type", entry.type).putExtra("live", entry.kind == Playlist.Kind.LIVE)
+                .putExtra("channel_key", LiveBrowser.channelKey(entry)).putExtra("channel_group", entry.group);
     }
 
     @Override public void onCreate(Bundle state) {
@@ -70,12 +90,13 @@ public final class PlayerActivity extends Activity {
         getWindow().setStatusBarColor(Ui.day(this) ? color(this, BG) : Color.BLACK);
         getWindow().setNavigationBarColor(Ui.day(this) ? color(this, NAV) : Color.BLACK);
         scale = Math.max(0, Math.min(store.videoScale(), SCALE_MODES.length - 1));
-        address = extra("url");
-        live = getIntent().getBooleanExtra("live", false);
+        if (state != null && state.getBundle("stream") != null) {
+            Intent stream = new Intent(getIntent());
+            stream.replaceExtras(state.getBundle("stream"));
+            setIntent(stream);
+        }
+        readStream();
         if (Playlist.resolve("", address).isEmpty()) { finish(); return; }
-        String type = extra("type").toLowerCase(Locale.ROOT);
-        if (type.equals("hls") || type.equals(MimeTypes.APPLICATION_M3U8)) mimeType = MimeTypes.APPLICATION_M3U8;
-        if (type.equals("dash") || type.equals(MimeTypes.APPLICATION_MPD)) mimeType = MimeTypes.APPLICATION_MPD;
         if (state != null) {
             position = state.getLong("position");
             playWhenReady = state.getBoolean("play", true);
@@ -88,6 +109,20 @@ public final class PlayerActivity extends Activity {
         createUi();
         Ui.updateSystemBars(this);
         applyFullScreen();
+        if (live) {
+            store.rememberChannel(extra("source_id"), extra("channel_key"));
+            loadChannels();
+        }
+        Diagnostics.log(this, "player_start", "live=" + live);
+    }
+
+    private void readStream() {
+        address = extra("url");
+        live = getIntent().getBooleanExtra("live", false);
+        String type = extra("type").toLowerCase(Locale.ROOT);
+        mimeType = null;
+        if (type.equals("hls") || type.equals(MimeTypes.APPLICATION_M3U8)) mimeType = MimeTypes.APPLICATION_M3U8;
+        if (type.equals("dash") || type.equals(MimeTypes.APPLICATION_MPD)) mimeType = MimeTypes.APPLICATION_MPD;
     }
 
     private void createUi() {
@@ -104,14 +139,14 @@ public final class PlayerActivity extends Activity {
             }
             return insets;
         });
-        LinearLayout layout = column(this);
+        layout = column(this);
         root.addView(layout, MATCH, MATCH);
         header = row(this);
         header.setBackgroundColor(Ui.day(this) ? color(this, BG) : Color.BLACK);
         padding(header, 14, 8, 14, 8);
         header.addView(iconButton("back", "Назад", this::finish), dp(this, 44), dp(this, 44));
         gap(header, 11);
-        TextView title = text(this, extra("title"), 17, WHITE, 700);
+        title = text(this, extra("title"), 17, WHITE, 700);
         title.setSingleLine();
         title.setEllipsize(TextUtils.TruncateAt.END);
         header.addView(title, new LinearLayout.LayoutParams(0, WRAP, 1));
@@ -123,6 +158,8 @@ public final class PlayerActivity extends Activity {
         surface = new PlayerView(this);
         surface.setResizeMode(SCALE_MODES[scale]);
         surface.setShowBuffering(PlayerView.SHOW_BUFFERING_WHEN_PLAYING);
+        surface.setControllerAutoShow(getPackageManager().hasSystemFeature(PackageManager.FEATURE_TOUCHSCREEN)
+                && !getPackageManager().hasSystemFeature(PackageManager.FEATURE_LEANBACK));
         surface.setShowNextButton(false);
         surface.setShowPreviousButton(false);
         surface.setShowRewindButton(!live);
@@ -134,7 +171,7 @@ public final class PlayerActivity extends Activity {
         padding(fullControls, 14, 12, 14, 12);
         fullControls.addView(iconButton("back", "Закрыть плеер", this::finish), dp(this, 48), dp(this, 48));
         gap(fullControls, 9);
-        TextView fullTitle = text(this, extra("title"), 16, WHITE, 700);
+        fullTitle = text(this, extra("title"), 16, WHITE, 700);
         fullTitle.setSingleLine();
         fullTitle.setTextColor(WHITE);
         fullTitle.setShadowLayer(dp(this, 3), 0, dp(this, 1), Color.BLACK);
@@ -164,6 +201,13 @@ public final class PlayerActivity extends Activity {
         footer = column(this);
         footer.setBackgroundColor(Ui.day(this) ? color(this, BG) : Color.BLACK);
         padding(footer, 18, 12, 18, 19);
+        updateFooter();
+        layout.addView(footer, MATCH, WRAP);
+        setContentView(root);
+    }
+
+    private void updateFooter() {
+        footer.removeAllViews();
         if (live) {
             TextView label = text(this, "●  ПРЯМОЙ ЭФИР", 11, MINT, 700);
             label.setLetterSpacing(.08f);
@@ -174,25 +218,24 @@ public final class PlayerActivity extends Activity {
             if (live) gap(footer, 9);
             footer.addView(text(this, description, 15, SECONDARY, 500), MATCH, WRAP);
         }
-        layout.addView(footer, MATCH, WRAP);
-        setContentView(root);
     }
 
     @Override protected void onStart() {
         super.onStart();
         if (surface == null) return;
-        String agent = extra("agent");
-        DefaultHttpDataSource.Factory http = new DefaultHttpDataSource.Factory()
-                .setUserAgent(agent.isEmpty() ? Network.AGENT : agent)
-                .setAllowCrossProtocolRedirects(true)
-                .setConnectTimeoutMs(10_000).setReadTimeoutMs(12_000);
-        String referer = extra("referer");
-        if (!referer.isEmpty()) http.setDefaultRequestProperties(Collections.singletonMap("Referer", referer));
-        player = new ExoPlayer.Builder(this).setMediaSourceFactory(new DefaultMediaSourceFactory(http)).build();
+        player = new ExoPlayer.Builder(this).build();
         player.setAudioAttributes(new AudioAttributes.Builder().setUsage(C.USAGE_MEDIA).setContentType(C.AUDIO_CONTENT_TYPE_MOVIE).build(), true);
         player.setHandleAudioBecomingNoisy(true);
         surface.setPlayer(player);
         player.addListener(new Player.Listener() {
+            @Override public void onPlaybackStateChanged(int state) {
+                Diagnostics.log(PlayerActivity.this, "player_state", "state=" + state);
+            }
+
+            @Override public void onPlayWhenReadyChanged(boolean playing, int reason) {
+                Diagnostics.log(PlayerActivity.this, "player_play", "play=" + playing + " reason=" + reason);
+            }
+
             @Override public void onPlayerError(PlaybackException error) {
                 if (mimeType == null && !triedHls && error.errorCode == PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED) {
                     triedHls = true;
@@ -212,7 +255,14 @@ public final class PlayerActivity extends Activity {
     private void prepare() {
         if (player == null) return;
         MediaItem item = new MediaItem.Builder().setUri(address).setMimeType(mimeType).build();
-        player.setMediaItem(item);
+        String agent = extra("agent");
+        DefaultHttpDataSource.Factory http = new DefaultHttpDataSource.Factory()
+                .setUserAgent(agent.isEmpty() ? Network.AGENT : agent)
+                .setAllowCrossProtocolRedirects(true)
+                .setConnectTimeoutMs(10_000).setReadTimeoutMs(12_000);
+        String referer = extra("referer");
+        if (!referer.isEmpty()) http.setDefaultRequestProperties(Collections.singletonMap("Referer", referer));
+        player.setMediaSource(new DefaultMediaSourceFactory(http).createMediaSource(item));
         if (!live && position > 0) player.seekTo(position);
         player.setPlayWhenReady(playWhenReady);
         player.prepare();
@@ -227,6 +277,7 @@ public final class PlayerActivity extends Activity {
     }
 
     @Override protected void onStop() {
+        remoteKey = KeyEvent.KEYCODE_UNKNOWN;
         if (player != null) {
             position = player.getCurrentPosition();
             playWhenReady = player.getPlayWhenReady();
@@ -238,6 +289,7 @@ public final class PlayerActivity extends Activity {
     }
 
     @Override protected void onSaveInstanceState(Bundle state) {
+        state.putBundle("stream", getIntent().getExtras());
         state.putLong("position", player == null ? position : player.getCurrentPosition());
         state.putBoolean("play", player == null ? playWhenReady : player.getPlayWhenReady());
         state.putBoolean("triedHls", triedHls);
@@ -309,8 +361,206 @@ public final class PlayerActivity extends Activity {
         root.requestApplyInsets();
     }
 
+    @Override public boolean dispatchKeyEvent(KeyEvent event) {
+        int key = event.getKeyCode();
+        if (key == remoteKey && key != KeyEvent.KEYCODE_UNKNOWN) {
+            if (event.getAction() == KeyEvent.ACTION_UP) {
+                remoteKey = KeyEvent.KEYCODE_UNKNOWN;
+                if (!event.isCanceled()) handleVideoKey(key);
+            }
+            return true;
+        }
+        if (player == null || channelOverlay != null || surface.isControllerFullyVisible()) {
+            return super.dispatchKeyEvent(event);
+        }
+        boolean videoKey = key == KeyEvent.KEYCODE_DPAD_UP || key == KeyEvent.KEYCODE_DPAD_CENTER
+                || key == KeyEvent.KEYCODE_ENTER || key == KeyEvent.KEYCODE_NUMPAD_ENTER;
+        boolean channelKey = live && (key == KeyEvent.KEYCODE_DPAD_DOWN || key == KeyEvent.KEYCODE_DPAD_LEFT
+                || key == KeyEvent.KEYCODE_DPAD_RIGHT || key == KeyEvent.KEYCODE_CHANNEL_UP
+                || key == KeyEvent.KEYCODE_CHANNEL_DOWN || key == KeyEvent.KEYCODE_PAGE_UP
+                || key == KeyEvent.KEYCODE_PAGE_DOWN);
+        if (!videoKey && !channelKey) return super.dispatchKeyEvent(event);
+        if (event.getAction() == KeyEvent.ACTION_DOWN && event.getRepeatCount() == 0) remoteKey = key;
+        return true;
+    }
+
+    private void handleVideoKey(int key) {
+        if (player == null) return;
+        switch (key) {
+            case KeyEvent.KEYCODE_DPAD_UP:
+                surface.setControllerShowTimeoutMs(0);
+                surface.showController();
+                break;
+            case KeyEvent.KEYCODE_DPAD_DOWN:
+                openChannels();
+                break;
+            case KeyEvent.KEYCODE_DPAD_LEFT:
+            case KeyEvent.KEYCODE_DPAD_RIGHT:
+                cycleChannel(true, key == KeyEvent.KEYCODE_DPAD_LEFT ? -1 : 1);
+                break;
+            case KeyEvent.KEYCODE_CHANNEL_UP:
+            case KeyEvent.KEYCODE_PAGE_UP:
+                cycleChannel(false, 1);
+                break;
+            case KeyEvent.KEYCODE_CHANNEL_DOWN:
+            case KeyEvent.KEYCODE_PAGE_DOWN:
+                cycleChannel(false, -1);
+                break;
+            default:
+                surface.setControllerAutoShow(false);
+                player.setPlayWhenReady(!player.getPlayWhenReady());
+                break;
+        }
+    }
+
+    private void loadChannels() {
+        Store.Source source = store.source();
+        if (source == null || !source.id.equals(extra("source_id"))) return;
+        loadingChannels = true;
+        catalogWorker.execute(() -> {
+            Store.Catalog loaded;
+            try {
+                loaded = store.readCatalog(source);
+            } catch (IOException ignored) {
+                loaded = null;
+            }
+            Store.Catalog result = loaded;
+            Guide saved = loaded == null ? new Guide() : store.readGuide(source).guide;
+            runOnUiThread(() -> {
+                if (isDestroyed() || isFinishing()) return;
+                loadingChannels = false;
+                catalog = result;
+                guide = saved;
+                if (openChannelsWhenLoaded) {
+                    openChannelsWhenLoaded = false;
+                    openChannels();
+                }
+            });
+        });
+    }
+
+    private void cycleChannel(boolean recent, int step) {
+        if (catalog == null) return;
+        if (recent && recentCycle.isEmpty()) recentCycle = store.recentChannels(catalog);
+        List<Playlist.Entry> channels = recent ? recentCycle : catalog.playlist.channels;
+        if (channels.size() < 2) return;
+        int current = channelIndex(channels);
+        int target = current < 0 ? (step > 0 ? 0 : channels.size() - 1) : Math.floorMod(current + step, channels.size());
+        switchChannel(channels.get(target), recent);
+    }
+
+    private int channelIndex(List<Playlist.Entry> channels) {
+        String current = extra("channel_key");
+        int fallback = -1;
+        for (int i = 0; i < channels.size(); i++) {
+            Playlist.Entry entry = channels.get(i);
+            if (!current.equals(LiveBrowser.channelKey(entry))) continue;
+            if (address.equals(entry.url)) return i;
+            if (fallback < 0) fallback = i;
+        }
+        return fallback;
+    }
+
+    private void switchChannel(Playlist.Entry channel, boolean keepCycle) {
+        closeChannels();
+        if (extra("channel_key").equals(LiveBrowser.channelKey(channel)) && address.equals(channel.url)
+                && extra("agent").equals(channel.userAgent) && extra("referer").equals(channel.referer)) return;
+        String sourceId = extra("source_id");
+        Guide.Programme programme = guide.current(channel, System.currentTimeMillis());
+        Intent next = intent(this, channel).putExtra("source_id", sourceId);
+        if (programme != null) next.putExtra("description", programme.title);
+        setIntent(next);
+        store.rememberChannel(sourceId, extra("channel_key"));
+        if (!keepCycle) recentCycle = Collections.emptyList();
+        readStream();
+        position = 0;
+        playWhenReady = true;
+        triedHls = false;
+        title.setText(channel.title);
+        fullTitle.setText(channel.title);
+        updateFooter();
+        errorPanel.setVisibility(View.GONE);
+        Diagnostics.log(this, "player_switch", "live=true");
+        prepare();
+    }
+
+    private void openChannels() {
+        if (channelOverlay != null) return;
+        if (loadingChannels) {
+            openChannelsWhenLoaded = true;
+            return;
+        }
+        if (catalog == null || catalog.playlist.channels.isEmpty()) {
+            Toast.makeText(this, "Список каналов недоступен", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        browserGroup = extra("channel_group");
+        surface.hideController();
+        layout.setDescendantFocusability(ViewGroup.FOCUS_BLOCK_DESCENDANTS);
+        layout.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
+        channelOverlay = column(this);
+        channelOverlay.setClickable(true);
+        LinearLayout top = row(this);
+        padding(top, 12, 4, 12, 4);
+        top.addView(iconButton("back", "Вернуться к видео", this::closeChannels), dp(this, 44), dp(this, 44));
+        TextView heading = text(this, "Сейчас", 19, WHITE, 700);
+        heading.setGravity(Gravity.CENTER_VERTICAL);
+        top.addView(heading, new LinearLayout.LayoutParams(0, dp(this, 44), 1));
+        channelOverlay.addView(top, MATCH, WRAP);
+        browser = new LiveBrowser(this, group -> {
+            browserGroup = group;
+            renderChannels(false);
+        }, channel -> switchChannel(channel, false), channel -> switchChannel(channel, false),
+                (channel, programme) -> new AlertDialog.Builder(this).setTitle(programme.title)
+                        .setMessage(programme.info.description).setPositiveButton("Закрыть", null).show(), null);
+        browser.setPanelTransparency(store.playbackTransparency());
+        channelOverlay.addView(browser.view(), new LinearLayout.LayoutParams(MATCH, 0, 1));
+        root.addView(channelOverlay, MATCH, MATCH);
+        renderChannels(true);
+        Diagnostics.log(this, "player_browser", "opened=true");
+    }
+
+    private void renderChannels(boolean focus) {
+        List<Playlist.Entry> recent = store.recentChannels(catalog);
+        List<LiveBrowser.Group> groups = LiveBrowser.groups(catalog.playlist.channels, recent.size());
+        int groupIndex = 0;
+        for (int i = 1; i < groups.size(); i++) {
+            if (Objects.equals(browserGroup, groups.get(i).key)) groupIndex = i;
+        }
+        browserGroup = groups.get(groupIndex).key;
+        List<Playlist.Entry> channels = new ArrayList<>();
+        if (LiveBrowser.RECENT.equals(browserGroup)) channels.addAll(recent);
+        else for (Playlist.Entry channel : catalog.playlist.channels) {
+            if (browserGroup == null || browserGroup.equals(channel.group)) channels.add(channel);
+        }
+        int current = channelIndex(channels);
+        int selected = current < 0 && !channels.isEmpty() ? 0 : current;
+        browser.show(groups, groupIndex, channels, selected, guide, System.currentTimeMillis(), false);
+        if (focus) browser.focusChannel(selected);
+    }
+
+    private void closeChannels() {
+        if (channelOverlay == null) return;
+        root.removeView(channelOverlay);
+        channelOverlay = null;
+        browser = null;
+        layout.setDescendantFocusability(ViewGroup.FOCUS_BEFORE_DESCENDANTS);
+        layout.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_AUTO);
+        surface.requestFocus();
+    }
+
+    @Override protected void onDestroy() {
+        catalogWorker.shutdownNow();
+        super.onDestroy();
+    }
+
     @Override public void onBackPressed() {
-        if (forcedLandscape) setFullScreen(false);
+        if (channelOverlay != null) closeChannels();
+        else if (surface != null && surface.isControllerFullyVisible()) {
+            surface.hideController();
+            surface.setControllerShowTimeoutMs(5000);
+        }
+        else if (forcedLandscape) setFullScreen(false);
         else super.onBackPressed();
     }
 

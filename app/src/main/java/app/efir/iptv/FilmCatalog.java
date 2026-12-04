@@ -11,15 +11,12 @@ import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
 
-import java.io.BufferedReader;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
-import java.io.FilterOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
-import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
@@ -36,25 +33,34 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
-import java.util.zip.GZIPInputStream;
-import java.util.zip.GZIPOutputStream;
 
 final class FilmCatalog {
     private static final long HOUR = 3_600_000L;
-    private static final String IMDB_DATA = "https://datasets.imdbws.com/title.ratings.tsv.gz";
+    private static final long RETRY_DELAY = 120_000L;
+    private static final Set<String> FILM_TYPES = new HashSet<>(Arrays.asList("Q11424", "Q202866", "Q506240", "Q226730", "Q20650540", "Q229390", "Q24862"));
+    private static final Set<String> SERIES_TYPES = new HashSet<>(Arrays.asList("Q5398426", "Q526877", "Q1259759", "Q1366112", "Q581714", "Q21191270"));
     private static final Pattern CYRILLIC = Pattern.compile("[А-Яа-яЁё]");
     private static final Pattern SERIES = Pattern.compile("(?iu)телесериал|сериал|tv series|television series|miniseries|animated series");
     private static final Pattern FILM = Pattern.compile("(?iu)фильм|(?<![a-z])(?:film|movie)(?![a-z])");
     private static final Pattern YEAR = Pattern.compile("(?<!\\d)(?:18|19|20)[0-9]{2}(?!\\d)");
     private static final Pattern KP_SCORE = Pattern.compile("<kp_rating\\b[^>]*>\\s*([0-9.,]+)\\s*</kp_rating>");
     private static final Pattern IMDB_SCORE = Pattern.compile("<imdb_rating\\b[^>]*>\\s*([0-9.,]+)\\s*</imdb_rating>");
+    private final Context context;
     private final File cache;
+    private final FilmIndex index;
     private final Handler main = new Handler(Looper.getMainLooper());
     private final ExecutorService lookups = Executors.newFixedThreadPool(4);
     private final ExecutorService artwork = Executors.newFixedThreadPool(3);
     private final ExecutorService widgets = Executors.newFixedThreadPool(5);
     private final ExecutorService ratings = Executors.newSingleThreadExecutor();
+    private final ExecutorService titleWorker = Executors.newSingleThreadExecutor();
     private final Set<String> pending = new HashSet<>();
+    private final Set<String> localPending = new HashSet<>(), titlePending = new HashSet<>();
+    private final LruCache<String, Boolean> localChecked = new LruCache<>(2048);
+    private final LruCache<String, Airing.Info> indexMatches = new LruCache<>(2048);
+    private final LruCache<String, Long> titleChecked = new LruCache<>(2048);
+    private final LruCache<String, Long> titleRetry = new LruCache<>(2048);
+    private long nextTitleBatch, imdbRetry;
     private final Set<String> pendingArtwork = new HashSet<>();
     private final Set<String> pendingWidgets = new HashSet<>();
     private final LruCache<String, Cached> found = new LruCache<>(1024);
@@ -83,13 +89,17 @@ final class FilmCatalog {
     }
 
     FilmCatalog(Context context, Runnable listener) {
-        cache = new File(context.getCacheDir(), "film-info");
+        this.context = context.getApplicationContext();
+        cache = new File(this.context.getCacheDir(), "film-info");
+        index = new FilmIndex(this.context);
         this.listener = listener;
     }
 
     Airing.Info enrich(Airing.Info original) {
         String key = original.lookupKey();
         Airing.Info combined = usablePoster(key, original);
+        Airing.Info identified = indexMatches.get(key);
+        if (identified != null) combined = combined.fill(identified);
         Cached cached = found.get(key);
         if (cached != null) combined = combined.fill(usablePoster(key, cached.info));
         Cached alternate = alternatives.get(key);
@@ -123,12 +133,17 @@ final class FilmCatalog {
         if (closed) return;
         long now = System.currentTimeMillis();
         Map<String, Airing.Info> facts = new LinkedHashMap<>();
+        Map<String, Airing.Info> local = new LinkedHashMap<>(), remote = new LinkedHashMap<>();
         for (Airing.Entry entry : rated) {
             Airing.Info original = entry.original;
             Airing.Info combined = entry.info;
             if (combined.imdb == 0 && combined.kpId.isEmpty() && !combined.imdbId.isEmpty()) queueArtwork(original, combined, now);
-            queueRatings(original, combined, now);
-            if (needsRatingFacts(combined, sort)) facts.put(original.lookupKey(), original);
+            queueRatings(combined, now);
+            if (needsRatingFacts(combined, sort)) {
+                String key = original.lookupKey();
+                facts.put(key, original);
+                queueTitleCandidate(key, combined, now, local, remote);
+            }
         }
         for (Airing.Entry entry : visible) {
             Airing.Info original = entry.original;
@@ -136,16 +151,193 @@ final class FilmCatalog {
             if (combined.poster.isEmpty()) queueArtwork(original, combined, now);
             if (combined.poster.isEmpty() || combined.description.isEmpty() ||
                     needsRatingFacts(combined, Airing.Sort.IMDB) || needsRatingFacts(combined, Airing.Sort.KINOPOISK)) {
-                facts.put(original.lookupKey(), original);
+                String key = original.lookupKey();
+                facts.put(key, original);
+                if (combined.imdbId.isEmpty() || combined.kpId.isEmpty()) queueTitleCandidate(key, combined, now, local, remote);
             }
         }
+        queueLocalTitles(local);
+        queueNetworkTitles(remote, now);
         for (Map.Entry<String, Airing.Info> entry : facts.entrySet()) {
             if (pending.size() >= 12) break;
-            queueFacts(entry.getKey(), entry.getValue(), now);
+            if (localPending.contains(entry.getKey()) || titlePending.contains(entry.getKey())) continue;
+            queueFacts(entry.getKey(), enrich(entry.getValue()), now);
         }
     }
 
-    boolean checkingRating(Airing.Entry entry, Airing.Sort source, long now) {
+    private void queueTitleCandidate(String key, Airing.Info info, long now, Map<String, Airing.Info> local,
+                                     Map<String, Airing.Info> remote) {
+        if (localChecked.get(key) == null) {
+            if (!localPending.contains(key)) local.put(key, info);
+            return;
+        }
+        Long checked = titleChecked.get(key);
+        Long retry = titleRetry.get(key);
+        if (!titlePending.contains(key) && (checked == null || checked <= now) && (retry == null || retry <= now)) {
+            remote.put(key, info);
+        }
+    }
+
+    private void queueLocalTitles(Map<String, Airing.Info> batch) {
+        if (batch.isEmpty()) return;
+        localPending.addAll(batch.keySet());
+        titleWorker.execute(() -> {
+            Map<String, Airing.Info> result = index.titles(batch);
+            main.post(() -> {
+                if (closed) return;
+                batch.keySet().forEach(key -> localChecked.put(key, true));
+                localPending.removeAll(batch.keySet());
+                result.forEach(indexMatches::put);
+                listener.run();
+            });
+        });
+    }
+
+    private void queueNetworkTitles(Map<String, Airing.Info> candidates, long now) {
+        if (candidates.isEmpty() || !titlePending.isEmpty() || nextTitleBatch > now) return;
+        Airing.Info first = candidates.values().iterator().next();
+        String language = titleLanguage(first);
+        Map<String, Airing.Info> batch = new LinkedHashMap<>();
+        for (Map.Entry<String, Airing.Info> entry : candidates.entrySet()) {
+            if (titleLanguage(entry.getValue()).equals(language)) batch.put(entry.getKey(), entry.getValue());
+            if (batch.size() == 12) break;
+        }
+        titlePending.addAll(batch.keySet());
+        titleWorker.execute(() -> {
+            long started = System.nanoTime();
+            Map<String, Airing.Info> result = new LinkedHashMap<>();
+            boolean unavailable = false;
+            try { result.putAll(networkTitles(batch, language)); }
+            catch (IOException | JSONException error) { unavailable = true; }
+            Diagnostics.log(context, "title_batch", "language=" + language + " requested=" + batch.size()
+                    + " matched=" + result.size() + " unavailable=" + unavailable + Diagnostics.elapsed(started));
+            boolean failed = unavailable;
+            main.post(() -> {
+                if (closed) return;
+                long finished = System.currentTimeMillis();
+                nextTitleBatch = finished + (failed ? RETRY_DELAY : 400);
+                for (String key : batch.keySet()) {
+                    if (failed) titleRetry.put(key, nextTitleBatch);
+                    else {
+                        titleChecked.put(key, finished + HOUR);
+                        titleRetry.remove(key);
+                    }
+                }
+                result.forEach((key, value) -> {
+                    Airing.Info local = indexMatches.get(key);
+                    indexMatches.put(key, local == null ? value : local.fill(value));
+                });
+                titlePending.removeAll(batch.keySet());
+                listener.run();
+                main.postDelayed(listener, nextTitleBatch - finished);
+            });
+        });
+    }
+
+    private static String titleLanguage(Airing.Info info) {
+        return CYRILLIC.matcher(queryTitle(info)).find() ? "ru" : "en";
+    }
+
+    private static String queryTitle(Airing.Info info) {
+        return info.originalTitle.isEmpty() ? info.name : info.originalTitle;
+    }
+
+    private Map<String, Airing.Info> networkTitles(Map<String, Airing.Info> batch, String language)
+            throws IOException, JSONException {
+        Set<String> names = new java.util.LinkedHashSet<>();
+        batch.values().forEach(info -> {
+            String title = queryTitle(info).replace('|', ' ').trim();
+            names.add(title);
+            if (language.equals("ru")) {
+                names.add(title + (info.kind == Airing.Kind.SERIES ? " (телесериал)" : " (фильм)"));
+                names.add(title + (info.kind == Airing.Kind.SERIES ? " (мультсериал)" : " (мультфильм)"));
+            } else names.add(title + (info.kind == Airing.Kind.SERIES ? " (TV series)" : " (film)"));
+        });
+        String site = language + "wiki";
+        JSONObject response = json("https://www.wikidata.org/w/api.php?action=wbgetentities&redirects=yes&format=json"
+                + "&props=claims%7Csitelinks&sites=" + site + "&sitefilter=" + site + "&titles=" + Uri.encode(String.join("|", names)));
+        JSONObject entities = response.getJSONObject("entities");
+        Map<String, Airing.Info> result = new LinkedHashMap<>();
+        for (Map.Entry<String, Airing.Info> entry : batch.entrySet()) {
+            Airing.Info wanted = entry.getValue(), match = null;
+            for (java.util.Iterator<String> keys = entities.keys(); keys.hasNext();) {
+                Airing.Info candidate = matchTitle(entities.optJSONObject(keys.next()), site, wanted);
+                if (candidate == null) continue;
+                if (match != null && (!match.imdbId.equals(candidate.imdbId) || !match.kpId.equals(candidate.kpId))) {
+                    match = null;
+                    break;
+                }
+                match = candidate;
+            }
+            if (match != null) result.put(entry.getKey(), match);
+        }
+        return result;
+    }
+
+    private static Airing.Info matchTitle(JSONObject entity, String site, Airing.Info wanted) {
+        if (entity == null || entity.has("missing")) return null;
+        JSONObject claims = entity.optJSONObject("claims"), links = entity.optJSONObject("sitelinks");
+        JSONObject page = links == null ? null : links.optJSONObject(site);
+        if (page == null || claims == null) return null;
+        String title = page.optString("title");
+        String name = Airing.normalizedTitle(queryTitle(wanted));
+        if (!name.equals(Airing.normalizedTitle(title))
+                && !name.equals(Airing.normalizedTitle(title.replaceFirst("\\s*\\([^()]*\\)$", "")))) return null;
+        JSONArray types = claims.optJSONArray("P31");
+        boolean kindMatches = false;
+        Set<String> allowedTypes = wanted.kind == Airing.Kind.SERIES ? SERIES_TYPES : FILM_TYPES;
+        for (int i = 0; types != null && i < types.length(); i++) {
+            JSONObject value = statementValue(types.optJSONObject(i));
+            JSONObject type = value == null ? null : value.optJSONObject("value");
+            if (type != null && allowedTypes.contains(type.optString("id"))) kindMatches = true;
+        }
+        if (!kindMatches) return null;
+        JSONArray dates = claims.optJSONArray("P577");
+        if (wanted.year > 0) {
+            boolean yearMatches = false;
+            for (int i = 0; dates != null && i < dates.length(); i++) {
+                JSONObject value = statementValue(dates.optJSONObject(i));
+                JSONObject date = value == null ? null : value.optJSONObject("value");
+                if (date != null && Airing.year(date.optString("time").replaceFirst("^\\+", "")) == wanted.year) yearMatches = true;
+            }
+            if (!yearMatches) return null;
+        }
+        String imdb = Airing.imdbId(claim(claims, "P345"));
+        String kp = Airing.kpId(claim(claims, "P2603"));
+        if (imdb.isEmpty() && kp.isEmpty()) return null;
+        if (!imdb.isEmpty() && !wanted.imdbId.isEmpty() && !imdb.equals(wanted.imdbId)
+                || !kp.isEmpty() && !wanted.kpId.isEmpty() && !kp.equals(wanted.kpId)) return null;
+        return wanted.withIds(imdb.isEmpty() ? wanted.imdbId : imdb, kp.isEmpty() ? wanted.kpId : kp);
+    }
+
+    private static JSONObject statementValue(JSONObject statement) {
+        JSONObject snak = statement == null ? null : statement.optJSONObject("mainsnak");
+        return snak == null ? null : snak.optJSONObject("datavalue");
+    }
+
+    enum RatingState { SCORED, ACTIVE, QUEUED, RETRY, UNAVAILABLE, MISSING }
+
+    RatingState ratingState(Airing.Entry entry, Airing.Sort source, long now) {
+        Airing.Info info = entry.info;
+        if (source.score(info) > 0) return RatingState.SCORED;
+        String key = entry.original.lookupKey();
+        if (localPending.contains(key) || titlePending.contains(key) || pending.contains(key) || pendingArtwork.contains(key)
+                || pendingWidgets.contains(info.kpId) || source == Airing.Sort.IMDB && checkingImdb.contains(info.imdbId)) return RatingState.ACTIVE;
+        Long retry = titleRetry.get(key);
+        if (source == Airing.Sort.IMDB && imdbRetry > now && !info.imdbId.isEmpty()) return RatingState.UNAVAILABLE;
+        if (retry != null && retry > now && needsRatingFacts(info, source)) return RatingState.RETRY;
+        if (checkingRating(entry, source, now) || source == Airing.Sort.IMDB && waitingForImdb.contains(info.imdbId)) return RatingState.QUEUED;
+        return RatingState.MISSING;
+    }
+
+    long nextRatingAttempt(long now) {
+        long next = Long.MAX_VALUE;
+        if (imdbRetry > now) next = imdbRetry;
+        for (long retry : titleRetry.snapshot().values()) if (retry > now) next = Math.min(next, retry);
+        return next == Long.MAX_VALUE ? 0 : next;
+    }
+
+    private boolean checkingRating(Airing.Entry entry, Airing.Sort source, long now) {
         Airing.Info info = entry.info;
         if (source.score(info) > 0 || now >= entry.programme.end) return false;
         if (!info.kpId.isEmpty() && (pendingWidgets.contains(info.kpId) || widgetDue(info.kpId, now))) return true;
@@ -199,6 +391,7 @@ final class FilmCatalog {
             Cached result = readCached(route, combined.kind);
             if (result == null) {
                 Airing.Info candidate = alternateArt(combined, alias, useCinemeta);
+                if (!registered) Diagnostics.log(context, "alternate_title", "result=" + (candidate.imdbId.isEmpty() ? "no_match" : "matched"));
                 result = new Cached(candidate, route, System.currentTimeMillis() + (candidate.poster.isEmpty() && candidate.imdb == 0 ? HOUR : 24 * HOUR));
                 writeCached(route, result);
             }
@@ -213,7 +406,7 @@ final class FilmCatalog {
         });
     }
 
-    private void queueRatings(Airing.Info original, Airing.Info info, long now) {
+    private void queueRatings(Airing.Info info, long now) {
         if ((info.imdb == 0 || info.kp == 0) && !info.kpId.isEmpty() && pendingWidgets.size() < 15
                 && widgetDue(info.kpId, now) && pendingWidgets.add(info.kpId)) {
             widgets.execute(() -> {
@@ -226,8 +419,7 @@ final class FilmCatalog {
                 });
             });
         }
-        boolean firstSourceFinished = info.kpId.isEmpty() ? alternatives.get(original.lookupKey()) != null : widgetScores.get(info.kpId) != null;
-        if (info.imdb == 0 && !info.imdbId.isEmpty() && firstSourceFinished
+        if (info.imdb == 0 && !info.imdbId.isEmpty()
                 && imdbDue(info.imdbId, now) && !checkingImdb.contains(info.imdbId)) {
             waitingForImdb.add(info.imdbId);
             scheduleRatingBatch();
@@ -241,7 +433,7 @@ final class FilmCatalog {
 
     private boolean imdbDue(String id, long now) {
         Long retryAt = imdbMisses.get(id);
-        return imdbScores.get(id) == null && (retryAt == null || retryAt <= now);
+        return imdbRetry <= now && imdbScores.get(id) == null && (retryAt == null || retryAt <= now);
     }
 
     private void scheduleRatingBatch() {
@@ -255,11 +447,15 @@ final class FilmCatalog {
         Cached cached = readCached(key, Airing.Kind.OTHER);
         if (cached != null) return new Scores(cached.info.imdb, cached.info.kp, cached.expires);
         double kp = 0, imdb = 0;
-        try (Network.Response response = Network.open("https://rating.kinopoisk.ru/" + id + ".xml", 8192, 3500, "application/xml, text/xml")) {
+        long started = System.nanoTime();
+        String status = "ok";
+        try (Network.Response response = Network.open("https://rating.kinopoisk.ru/" + id + ".xml", 8192, 6000, "application/xml, text/xml")) {
             String xml = readText(response.input, 8192);
             kp = score(KP_SCORE, xml);
             imdb = score(IMDB_SCORE, xml);
-        } catch (IOException ignored) { }
+        } catch (IOException error) { status = error.getClass().getSimpleName(); }
+        Diagnostics.log(context, "rating_widget", "source=kinopoisk status=" + status + " imdb=" + (imdb > 0)
+                + " kp=" + (kp > 0) + Diagnostics.elapsed(started));
         long expires = System.currentTimeMillis() + (imdb > 0 || kp > 0 ? 24 * HOUR : HOUR / 6);
         writeCached(key, new Cached(metadata(Airing.Kind.OTHER, "", "", 0, "", id, "").withRatings(imdb, kp), "", expires));
         return new Scores(imdb, kp, expires);
@@ -272,6 +468,7 @@ final class FilmCatalog {
         artwork.shutdownNow();
         widgets.shutdownNow();
         ratings.shutdownNow();
+        titleWorker.shutdownNow();
     }
 
     private Cached load(String key, Airing.Info original, Consumer<Cached> publish) {
@@ -330,7 +527,7 @@ final class FilmCatalog {
         for (int i = 0; i < entries.length - 768; i++) entries[i].delete();
     }
 
-    private static Cached online(Airing.Info original, Consumer<Cached> publish) {
+    private Cached online(Airing.Info original, Consumer<Cached> publish) {
         String imdbId = original.imdbId, kpId = original.kpId;
         String poster = "", description = "", source = "", alias = original.originalTitle, wikidataId = "";
         int year = 0;
@@ -379,7 +576,7 @@ final class FilmCatalog {
         return new Airing.Info(kind, "", description, poster, year, imdbId, kpId, 0, 0, source);
     }
 
-    private static String findEntity(Airing.Info info, String language) {
+    private String findEntity(Airing.Info info, String language) {
         String title = Airing.normalizedTitle(info.name);
         try {
             JSONArray rows = json("https://www.wikidata.org/w/api.php?action=wbsearchentities&limit=6&format=json&language="
@@ -402,7 +599,7 @@ final class FilmCatalog {
         } catch (IOException | JSONException ignored) { return ""; }
     }
 
-    private static Airing.Info alternateArt(Airing.Info original, String alias, boolean useCinemeta) {
+    private Airing.Info alternateArt(Airing.Info original, String alias, boolean useCinemeta) {
         Airing.Info movie = metadata(original.kind, "", "", 0, "", "", "");
         if (useCinemeta) {
             try {
@@ -424,7 +621,7 @@ final class FilmCatalog {
         return movie;
     }
 
-    private static JSONObject cinemeta(Airing.Info info, String alias) throws IOException, JSONException {
+    private JSONObject cinemeta(Airing.Info info, String alias) throws IOException, JSONException {
         String type = info.kind == Airing.Kind.SERIES ? "series" : "movie";
         String host = "https://v3-cinemeta.strem.io";
         if (!info.imdbId.isEmpty()) {
@@ -451,7 +648,7 @@ final class FilmCatalog {
         return value.length() > 620 ? value.substring(0, 620) + "…" : value;
     }
 
-    private static Airing.Info tvmaze(Airing.Info original, String alias) throws IOException, JSONException {
+    private Airing.Info tvmaze(Airing.Info original, String alias) throws IOException, JSONException {
         JSONObject show = null;
         if (!original.imdbId.isEmpty()) {
             try {
@@ -484,7 +681,7 @@ final class FilmCatalog {
                 Playlist.resolve("", show.optString("url")));
     }
 
-    private static JSONObject wiki(Airing.Info original, String language, String queryName) {
+    private JSONObject wiki(Airing.Info original, String language, String queryName) {
         String type = language.equals("ru") ? original.kind == Airing.Kind.SERIES ? " телесериал" : " фильм"
                 : original.kind == Airing.Kind.SERIES ? " television series" : " film";
         String name = queryName.replace('"', ' ').trim();
@@ -536,7 +733,7 @@ final class FilmCatalog {
         return tied ? null : best;
     }
 
-    private static JSONObject entity(String id) {
+    private JSONObject entity(String id) {
         try {
             JSONObject entities = json("https://www.wikidata.org/w/api.php?action=wbgetentities&props=claims%7Clabels&languages=en&format=json&ids=" + id).optJSONObject("entities");
             return entities == null ? null : entities.optJSONObject(id);
@@ -575,11 +772,21 @@ final class FilmCatalog {
         return value.find() ? Airing.rating(value.group(1)) : 0;
     }
 
-    private static JSONObject json(String address) throws IOException, JSONException { return new JSONObject(fetchText(address)); }
+    private JSONObject json(String address) throws IOException, JSONException { return new JSONObject(fetchText(address)); }
 
-    private static String fetchText(String address) throws IOException {
+    private String fetchText(String address) throws IOException {
+        long started = System.nanoTime();
+        String host = Uri.parse(address).getHost();
+        String source = "www.wikidata.org".equals(host) ? "wikidata" : "v3-cinemeta.strem.io".equals(host) ? "cinemeta"
+                : "api.tvmaze.com".equals(host) ? "tvmaze" : "wikipedia";
         try (Network.Response response = Network.open(address, 2 * 1024 * 1024, 3500, "application/json")) {
-            return readText(response.input, 2 * 1024 * 1024);
+            String result = readText(response.input, 2 * 1024 * 1024);
+            Diagnostics.log(context, "metadata_request", "source=" + source + " status=ok" + Diagnostics.elapsed(started));
+            return result;
+        } catch (IOException error) {
+            Diagnostics.log(context, "metadata_request", "source=" + source + " status=" + error.getClass().getSimpleName()
+                    + Diagnostics.elapsed(started));
+            throw error;
         }
     }
 
@@ -600,11 +807,20 @@ final class FilmCatalog {
         waitingForImdb.clear();
         checkingImdb.addAll(batch);
         ratings.execute(() -> {
-            Map<String, Double> result = scanRatings(batch);
+            Map<String, Double> result = index.ratings(batch);
             main.post(() -> {
                 if (closed) return;
                 checkingImdb.clear();
-                long retryAt = System.currentTimeMillis() + HOUR / 6;
+                long now = System.currentTimeMillis();
+                if (result == null) {
+                    imdbRetry = now + RETRY_DELAY;
+                    waitingForImdb.clear();
+                    main.postDelayed(listener, RETRY_DELAY);
+                    listener.run();
+                    return;
+                }
+                imdbRetry = 0;
+                long retryAt = now + HOUR / 6;
                 for (String id : batch) {
                     double score = result.getOrDefault(id, 0.0);
                     if (score > 0) imdbScores.put(id, score);
@@ -614,56 +830,5 @@ final class FilmCatalog {
                 scheduleRatingBatch();
             });
         });
-    }
-
-    private Map<String, Double> scanRatings(Set<String> ids) {
-        Map<String, Double> result = new HashMap<>();
-        for (String id : ids) {
-            Cached cached = readCached("imdb\n" + id, Airing.Kind.OTHER);
-            if (cached != null) result.put(id, cached.info.imdb);
-        }
-        if (result.size() == ids.size()) return result;
-        File dataset = new File(cache, "imdb-ratings.tsv.gz");
-        if (!dataset.isFile() || System.currentTimeMillis() - dataset.lastModified() > 24 * HOUR) {
-            writeRatings(dataset);
-        }
-        try (BufferedReader input = new BufferedReader(new InputStreamReader(new GZIPInputStream(new FileInputStream(dataset)), StandardCharsets.UTF_8))) {
-            for (String line; !Thread.currentThread().isInterrupted() && (line = input.readLine()) != null;) {
-                int first = line.indexOf('\t');
-                if (first < 1) continue;
-                String id = line.substring(0, first);
-                if (!ids.contains(id) || result.containsKey(id)) continue;
-                int second = line.indexOf('\t', first + 1);
-                if (second > first) {
-                    double value = Airing.rating(line.substring(first + 1, second));
-                    result.put(id, value);
-                    Airing.Info info = metadata(Airing.Kind.OTHER, "", "", 0, id, "", "").withRatings(value, 0);
-                    writeCached("imdb\n" + id, new Cached(info, "", System.currentTimeMillis() + 24 * HOUR));
-                }
-                if (result.size() == ids.size()) break;
-            }
-        } catch (IOException ignored) { }
-        return result;
-    }
-
-    private void writeRatings(File dataset) {
-        cache.mkdirs();
-        AtomicFile file = new AtomicFile(dataset);
-        FileOutputStream output = null;
-        try (Network.Response response = Network.open(IMDB_DATA, 100L * 1024 * 1024, 12_000, "*/*")) {
-            output = file.startWrite();
-            try (GZIPOutputStream zip = new GZIPOutputStream(new FilterOutputStream(output) {
-                @Override public void close() throws IOException { flush(); }
-            }, 16_384)) {
-                byte[] buffer = new byte[16_384];
-                for (int size; (size = response.input.read(buffer)) != -1;) {
-                    if (Thread.currentThread().isInterrupted()) throw new IOException("Interrupted");
-                    zip.write(buffer, 0, size);
-                }
-            }
-            file.finishWrite(output);
-        } catch (IOException ignored) {
-            if (output != null) file.failWrite(output);
-        }
     }
 }

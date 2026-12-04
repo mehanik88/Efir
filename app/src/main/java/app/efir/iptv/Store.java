@@ -119,6 +119,41 @@ final class Store {
     void setAiringTimeOrder(Airing.Sort time) { preferences.edit().putInt("airing_time_order", time.ordinal()).apply(); }
     void setAiringRatingSource(Airing.Sort source) { preferences.edit().putInt("airing_rating_source", source.ordinal()).apply(); }
 
+    int playbackTransparency() { return Math.max(0, Math.min(70, preferences.getInt("playback_transparency", 25))); }
+    void setPlaybackTransparency(int value) { preferences.edit().putInt("playback_transparency", value).apply(); }
+
+    void rememberChannel(String sourceId, String channel) {
+        if (sourceId.isEmpty() || channel.isEmpty() || !sourceId.equals(preferences.getString("source_id", ""))) return;
+        List<String> keys = recentChannelKeys(sourceId);
+        keys.remove(channel);
+        keys.add(0, channel);
+        if (keys.size() > 20) keys.subList(20, keys.size()).clear();
+        preferences.edit().putString("recent_channels_" + sourceId, new JSONArray(keys).toString()).apply();
+    }
+
+    List<Playlist.Entry> recentChannels(Catalog catalog) {
+        Map<String, Playlist.Entry> byKey = new java.util.HashMap<>();
+        for (Playlist.Entry channel : catalog.playlist.channels) byKey.putIfAbsent(LiveBrowser.channelKey(channel), channel);
+        List<Playlist.Entry> recent = new ArrayList<>();
+        for (String key : recentChannelKeys(catalog.source.id)) {
+            Playlist.Entry channel = byKey.get(key);
+            if (channel != null) recent.add(channel);
+        }
+        return recent;
+    }
+
+    private List<String> recentChannelKeys(String sourceId) {
+        Set<String> keys = new LinkedHashSet<>();
+        try {
+            JSONArray entries = new JSONArray(preferences.getString("recent_channels_" + sourceId, "[]"));
+            for (int i = 0; i < entries.length() && keys.size() < 20; i++) {
+                String key = entries.optString(i);
+                if (!key.isEmpty()) keys.add(key);
+            }
+        } catch (JSONException ignored) { }
+        return new ArrayList<>(keys);
+    }
+
     boolean findPublicGuide() { return preferences.getBoolean("public_guide", true); }
     String manualGuide() { return preferences.getString("manual_guide", ""); }
 
@@ -189,6 +224,7 @@ final class Store {
             if (previous != null) {
                 new File(directory, previous.file).delete();
                 if (!source.id.equals(previous.id)) {
+                    preferences.edit().remove("recent_channels_" + previous.id).apply();
                     guideFile(previous).delete();
                     epgOneFile(previous).delete();
                 }
@@ -203,6 +239,7 @@ final class Store {
         if (!preferences.edit().remove("source_id").remove("address").remove("base").remove("playlist_file")
                 .remove("name").remove("updated_at").commit()) throw new IOException("Не удалось удалить подписку.");
         if (source != null) {
+            preferences.edit().remove("recent_channels_" + source.id).apply();
             new File(directory, source.file).delete();
             guideFile(source).delete();
             epgOneFile(source).delete();
@@ -370,19 +407,27 @@ final class Store {
                 || country.equals("DE") || country.equals("FR") || country.equals("UA");
     }
 
-    private static void mergePublicGuide(Guide guide, String address, List<Playlist.Entry> channels, long now, BooleanSupplier cancelled) {
+    private void mergePublicGuide(Guide guide, String address, List<Playlist.Entry> channels, long now, BooleanSupplier cancelled) {
         Guide loaded = downloadGuide(address, channels, now, false, cancelled);
         if (loaded != null) guide.fillGaps(loaded, now);
     }
 
-    private static Guide downloadGuide(String address, List<Playlist.Entry> channels, long now,
+    private Guide downloadGuide(String address, List<Playlist.Entry> channels, long now,
                                        boolean trustNumericIds, BooleanSupplier cancelled) {
         if (cancelled.getAsBoolean()) return null;
+        long started = System.nanoTime();
+        String source = isEpgOne(address) ? "epg_one" : hasHost(address, "iptvx.one") ? "iptvx"
+                : hasHost(address, "epg.pw") ? "epg_pw" : hasHost(address, "epgshare01.online") ? "epgshare" : "provider_or_manual";
         long limit = isEpgOne(address) ? EPG_ONE_LIMIT : GUIDE_LIMIT;
         try (Network.Response response = Network.open(address, limit, 7_000, "application/xml, */*")) {
             Guide loaded = Guide.read(response.input, channels, now, response.url, trustNumericIds, cancelled);
-            return loaded.schedules.isEmpty() || cancelled.getAsBoolean() ? null : loaded;
-        } catch (IOException | org.xmlpull.v1.XmlPullParserException ignored) {
+            boolean stopped = cancelled.getAsBoolean();
+            Diagnostics.log(context, "guide_source", "source=" + source + " schedules=" + loaded.schedules.size()
+                    + " cancelled=" + stopped + Diagnostics.elapsed(started));
+            return loaded.schedules.isEmpty() || stopped ? null : loaded;
+        } catch (IOException | org.xmlpull.v1.XmlPullParserException error) {
+            Diagnostics.log(context, "guide_source_error", "source=" + source + " error=" + error.getClass().getSimpleName()
+                    + Diagnostics.elapsed(started));
             return null;
         }
     }

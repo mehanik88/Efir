@@ -36,6 +36,12 @@ final class Airing {
     private static final Pattern IMDB_ID = Pattern.compile("(?i)\\btt[0-9]{5,12}\\b");
     private static final Pattern KP_ID = Pattern.compile("(?:/(?:film|series)/)?([0-9]{1,10})/?$");
 
+    private static final Pattern POSTER_KP = Pattern.compile(
+            "https?://kinopoiskapiunofficial\\.tech/images/posters/kp(?:_small)?/([0-9]{1,10})\\.(?:jpg|jpeg|png|webp)(?:[?#].*)?",
+            Pattern.CASE_INSENSITIVE);
+    private static final Pattern NUMBERED_EPISODE = Pattern.compile(
+            "(?iu)(?:\\b\\d{1,3}\\s*сезон\\s*[,.:–— -]*\\s*\\d{1,4}\\s*(?:серия|эпизод)|сезон\\s*\\d{1,3}\\s*[,.:–— -]*\\s*(?:серия|эпизод)\\s*\\d{1,4})");
+
     static final class Info {
         final Kind kind;
         final String name, description, poster, imdbId, kpId, source, originalTitle;
@@ -74,6 +80,10 @@ final class Airing {
                     kp > 0 ? kp : fallback.kp,
                     source.isEmpty() && (description.isEmpty() || poster.isEmpty()) ? fallback.source : source,
                     prefer(originalTitle, fallback.originalTitle));
+        }
+
+        Info withIds(String imdbId, String kpId) {
+            return new Info(kind, name, description, poster, year, imdbId, kpId, imdb, kp, source, originalTitle);
         }
 
         Info withPoster(String value) {
@@ -121,7 +131,7 @@ final class Airing {
         for (Playlist.Entry channel : channels) {
             Guide.Programme programme = guide.current(channel, now);
             if (programme == null) continue;
-            Info info = describe(channel, programme);
+            Info info = guide.metadata(channel, programme);
             if (info.kind != Kind.OTHER) result.add(new Entry(channel, programme, info));
         }
         return result;
@@ -129,12 +139,42 @@ final class Airing {
 
     static Info describe(Playlist.Entry channel, Guide.Programme programme) {
         Info info = programme.info;
+        String base = normalizedTitle(info.name.split("[│┊|]", 2)[0]);
+        if (base.equals("решала") && (normalizedTitle(channel.title).matches("че(?: hd)?")
+                || channel.id.equalsIgnoreCase("che")
+                || info.description.startsWith("Каждый день тысячи россиян становятся жертвами аферистов"))) {
+            return info.withKind(Kind.OTHER);
+        }
+        if (base.equals("футурама") || base.equals("futurama")) {
+            String description = Playlist.searchKey(info.description);
+            boolean episode = programme.end - programme.start <= 45 * 60_000L && description.contains("фрай")
+                    && (description.contains("3000") || description.contains("бендер"));
+            if (info.kind == Kind.SERIES || episode) info = identify(info, Kind.SERIES, 1999, "tt0149460", "79920");
+        } else if (info.kind != Kind.SERIES && (base.equals("троя") || base.equals("troy"))) {
+            String description = Playlist.searchKey(info.description);
+            boolean feature = programme.end - programme.start >= 120 * 60_000L && description.contains("парис")
+                    && description.contains("елен") && (description.contains("украл") || description.contains("похитил"));
+            if (info.year == 2004 || info.year == 0 && feature) info = identify(info, Kind.FILM, 2004, "tt0332452", "3442");
+        }
+        if (info.kpId.isEmpty()) info = info.withIds(info.imdbId, posterId(info.poster));
         if (info.kind == Kind.OTHER && programme.end - programme.start >= 20 * 60_000L && !NON_FICTION.matcher(info.name).find()) {
             Kind inferred = category(channel.group, false);
             if (inferred != Kind.OTHER) return info.withKind(inferred);
         }
         return info;
     }
+
+    private static Info identify(Info info, Kind kind, int year, String imdbId, String kpId) {
+        if (!info.imdbId.isEmpty() && !info.imdbId.equals(imdbId) || !info.kpId.isEmpty() && !info.kpId.equals(kpId)) return info;
+        return new Info(kind, info.name, info.description, info.poster, year, imdbId, kpId, info.imdb, info.kp, info.source, info.originalTitle);
+    }
+
+    private static String posterId(String poster) {
+        Matcher match = POSTER_KP.matcher(poster);
+        return match.matches() ? match.group(1) : "";
+    }
+
+    static boolean hasNumberedEpisode(String value) { return EPISODE.matcher(value).find() || NUMBERED_EPISODE.matcher(value).find(); }
 
     static Comparator<Entry> order(Sort time, Sort source, long now) {
         Comparator<Entry> newest = Comparator.comparingLong((Entry entry) -> entry.programme.start).reversed();
@@ -155,17 +195,21 @@ final class Airing {
         Kind kind = category(categories, true);
         boolean suffixEpisode = EPISODE_SUFFIX.matcher(title).find();
         if (LEADING_SERIES.matcher(title).find() || (!NON_FICTION.matcher(categories + " " + title).find()
-                && (suffixEpisode || (kind == Kind.OTHER && (EPISODE.matcher(title).find() || episodic))))) kind = Kind.SERIES;
+                && (suffixEpisode || (kind == Kind.OTHER && (hasNumberedEpisode(title) || episodic))))) kind = Kind.SERIES;
         else if (kind == Kind.OTHER && LEADING_FILM.matcher(title).find()) kind = Kind.FILM;
         String name = LEADING_FILM.matcher(LEADING_SERIES.matcher(title).replaceFirst("")).replaceFirst("")
                 .replaceFirst("^[\\s.:'\"«—–-]+", "");
-        if (kind == Kind.SERIES) name = EPISODE.split(name.split("[│┊|]", 2)[0], 2)[0].replaceFirst("[\\s.,:—–(-]+$", "");
+        if (kind == Kind.SERIES) {
+            name = NUMBERED_EPISODE.split(name.split("[│┊|]", 2)[0], 2)[0];
+            name = EPISODE.split(name, 2)[0].replaceFirst("[\\s.,:—–(-]+$", "");
+        }
         Matcher yearInTitle = YEAR.matcher(name);
         if (yearInTitle.find()) {
             if (year == 0) year = Integer.parseInt(yearInTitle.group(1));
             name = name.substring(0, yearInTitle.start()).trim();
         }
         name = name.replaceAll("^[\\s'\"«“]+|[\\s'\"»”]+$", "");
+        if (kpId.isEmpty()) kpId = posterId(poster);
         String summary = kind == Kind.OTHER && description.length() > 350 ? description.substring(0, 350) : description;
         return new Info(kind, name.isEmpty() ? title : name, summary, poster, year, imdbId, kpId, imdb, kp, "");
     }

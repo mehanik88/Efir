@@ -24,6 +24,7 @@ import android.text.InputType;
 import android.text.TextUtils;
 import android.text.TextWatcher;
 import android.view.Gravity;
+import android.view.KeyEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.WindowInsets;
@@ -36,6 +37,7 @@ import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ProgressBar;
 import android.widget.ScrollView;
+import android.widget.SeekBar;
 import android.widget.Switch;
 import android.widget.TextView;
 import android.widget.Toast;
@@ -60,11 +62,13 @@ import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
+import app.efir.iptv.FilmCatalog.RatingState;
+
 import static app.efir.iptv.Ui.*;
 
 public final class MainActivity extends Activity {
     private static final int WATCH = 0, LIVE = 1, SOURCES = 2;
-    private static final int FILE_PICKER = 40;
+    private static final int FILE_PICKER = 40, DIAGNOSTICS_PICKER = 41;
     private static final int PAGE_SIZE = 30;
     private static final long PLAYLIST_RETRY_AGE = 4 * 3_600_000L;
     private static final long PLAYLIST_AGE = 12 * 3_600_000L;
@@ -103,7 +107,7 @@ public final class MainActivity extends Activity {
     private List<Show> movies = new ArrayList<>(), series = new ArrayList<>();
     private long guideCheckedAt;
     private volatile int guideGeneration;
-    private boolean guideWorking, catalogWorking, searching, visible, playlistMode, sideNav, television, inlineWatchControls;
+    private boolean guideWorking, catalogWorking, searching, visible, playlistMode, sideNav, television, remoteLayout, inlineWatchControls;
     private int tab, watchFilter, limit = PAGE_SIZE, gridColumns = 1;
     private Airing.Sort timeOrder, ratingSource;
     private Store.GuideRefresh guideRefresh;
@@ -113,6 +117,7 @@ public final class MainActivity extends Activity {
     private List<Airing.Entry> airingEntries = new ArrayList<>();
     private LiveBrowser liveBrowser;
     private Playlist groupedPlaylist;
+    private List<Playlist.Entry> recentChannels = new ArrayList<>();
     private List<LiveBrowser.Group> liveGroups = new ArrayList<>();
     private String liveGroup, liveChannel;
     private boolean landscape;
@@ -124,7 +129,7 @@ public final class MainActivity extends Activity {
     private GuideCards guideCards;
     private List<GuideItem> guideItems;
     private EditText searchField;
-    private long lastAutomaticRefresh;
+    private long lastAutomaticRefresh, nextProgressLog;
 
     private static final class Show {
         final String title;
@@ -147,6 +152,7 @@ public final class MainActivity extends Activity {
         Ui.applyTheme(this, store.theme());
         super.onCreate(state);
         television = getPackageManager().hasSystemFeature(PackageManager.FEATURE_LEANBACK);
+        Diagnostics.log(this, "app_start", "version=" + appVersion() + " android_api=" + Build.VERSION.SDK_INT);
         timeOrder = Airing.Sort.values()[Math.max(0, Math.min(2, store.airingTimeOrder()))];
         ratingSource = store.airingRatingSource() == Airing.Sort.KINOPOISK.ordinal() ? Airing.Sort.KINOPOISK : Airing.Sort.IMDB;
         guideRefresh = store.guideRefresh();
@@ -207,6 +213,7 @@ public final class MainActivity extends Activity {
         nav = row(this);
         nav.setBackgroundColor(color(this, NAV));
         arrange(getResources().getConfiguration());
+        Diagnostics.log(this, "input_layout", "remote=" + remoteLayout + " leanback=" + television);
         root.setOnApplyWindowInsetsListener((view, insets) -> {
             if (Build.VERSION.SDK_INT >= 30) {
                 Insets edges = insets.getInsets(WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
@@ -231,11 +238,19 @@ public final class MainActivity extends Activity {
         });
     }
 
+    private String appVersion() {
+        try { return getPackageManager().getPackageInfo(getPackageName(), 0).versionName; }
+        catch (PackageManager.NameNotFoundException ignored) { return "unknown"; }
+    }
+
     private void arrange(Configuration configuration) {
         landscape = configuration.orientation == Configuration.ORIENTATION_LANDSCAPE;
         int width = configuration.screenWidthDp;
-        sideNav = tab != LIVE && landscape && width >= 480;
-        int usableWidth = width - (sideNav ? 132 : 0);
+        remoteLayout = configuration.touchscreen == Configuration.TOUCHSCREEN_NOTOUCH
+                || !getPackageManager().hasSystemFeature(PackageManager.FEATURE_TOUCHSCREEN);
+        sideNav = remoteLayout || tab != LIVE && landscape && width >= 480;
+        int navWidth = remoteLayout ? 56 : 132;
+        int usableWidth = width - (sideNav ? navWidth : 0);
         gridColumns = usableWidth >= 1000 ? 3 : usableWidth >= 580 ? 2 : 1;
         inlineWatchControls = sideNav && usableWidth >= 450;
         shell.removeAllViews();
@@ -250,7 +265,7 @@ public final class MainActivity extends Activity {
         padding(guideList, horizontal - 5, 0, horizontal - 5, 28);
         guideLayout.setSpanCount(gridColumns);
         if (sideNav) {
-            shell.addView(nav, dp(this, 132), MATCH);
+            shell.addView(nav, dp(this, navWidth), MATCH);
             shell.addView(page, new LinearLayout.LayoutParams(0, MATCH, 1));
         } else {
             shell.addView(page, new LinearLayout.LayoutParams(MATCH, 0, 1));
@@ -347,6 +362,7 @@ public final class MainActivity extends Activity {
             try {
                 Store.Catalog loaded = operation.load();
                 Store.SavedGuide cached = restore ? store.readGuide(loaded.source) : null;
+                if (cached != null) cached.guide.indexTitles(loaded.playlist.channels);
                 runOnUiThread(() -> {
                     if (isDestroyed()) return;
                     boolean same = savedSource != null && savedSource.id.equals(loaded.source.id);
@@ -355,6 +371,7 @@ public final class MainActivity extends Activity {
                     savedSource = loaded.source;
                     sourceError = "";
                     indexTitles(loaded.playlist);
+                    Diagnostics.log(this, "playlist_ready", "channels=" + loaded.playlist.channels.size() + " restored=" + restore);
                     if (cached != null) {
                         guide = cached.guide;
                         guideCheckedAt = cached.checkedAt;
@@ -430,10 +447,14 @@ public final class MainActivity extends Activity {
         else if (tab == SOURCES) render(true);
         guideWorker.execute(() -> {
             if (generation != guideGeneration) return;
+            long started = System.nanoTime();
+            Diagnostics.log(this, "guide_start", "channels=" + active.playlist.channels.size() + " public=" + publicSources);
             Guide result = store.findGuide(active, manual, publicSources, now, () -> generation != guideGeneration);
             result.fillGaps(cached, now);
             if (generation != guideGeneration) return;
+            result.indexTitles(active.playlist.channels);
             store.saveGuide(active.source, result, now);
+            Diagnostics.log(this, "guide_ready", "schedules=" + result.schedules.size() + Diagnostics.elapsed(started));
             runOnUiThread(() -> {
                 if (isDestroyed() || generation != guideGeneration) return;
                 guide = result;
@@ -522,12 +543,15 @@ public final class MainActivity extends Activity {
             button.setGravity(Gravity.CENTER);
             int color = i == tab ? MINT : SECONDARY;
             button.addView(new Ui.Icon(this, TAB_ICONS[i], color, 21), dp(this, 25), dp(this, 24));
-            gap(button, horizontal ? 7 : 4);
-            button.addView(text(this, TAB_NAMES[i], sideNav || horizontal ? 13 : 11, color, 500), WRAP, WRAP);
+            if (remoteLayout) button.setContentDescription(TAB_NAMES[i]);
+            else {
+                gap(button, horizontal ? 7 : 4);
+                button.addView(text(this, TAB_NAMES[i], sideNav || horizontal ? 13 : 11, color, 500), WRAP, WRAP);
+            }
             click(button, i == tab ? MINT_PANEL : NAV, 17, 0, () -> selectTab(selected));
             button.setSelected(i == tab);
             button.setTag("tab-" + i);
-            if (sideNav) nav.addView(button, MATCH, dp(this, 66));
+            if (sideNav) nav.addView(button, MATCH, dp(this, remoteLayout ? 48 : 66));
             else nav.addView(button, new LinearLayout.LayoutParams(0, MATCH, 1));
             if (i == tab && restoreFocus) button.requestFocus();
         }
@@ -555,7 +579,7 @@ public final class MainActivity extends Activity {
     }
 
     private void render(boolean preservePosition) {
-        boolean browser = landscape && tab == LIVE && catalog != null && !catalog.playlist.channels.isEmpty();
+        boolean browser = (landscape || remoteLayout) && tab == LIVE && catalog != null && !catalog.playlist.channels.isEmpty();
         boolean cards = !browser && catalog != null && showingGuide();
         liveBrowser.view().setVisibility(browser ? View.VISIBLE : View.GONE);
         guideList.setVisibility(cards ? View.VISIBLE : View.GONE);
@@ -732,37 +756,56 @@ public final class MainActivity extends Activity {
         List<Airing.Entry> visibleEntries = new ArrayList<>(matches.subList(first, last));
         if (details != null && !visibleEntries.contains(details)) visibleEntries.add(0, details);
         filmCatalog.request(visibleEntries, matches, ratingSource);
-        int scored = 0, checking = 0;
+        int scored = 0, active = 0, queued = 0, retry = 0;
         for (Airing.Entry entry : matches) {
-            boolean pending = filmCatalog.checkingRating(entry, ratingSource, now);
-            if (ratingSource.score(entry.info) > 0) scored++;
-            else if (pending) checking++;
-            guideItems.add(new GuideItem(entry.channel, entry.programme, entry, ratingSource, pending, now));
+            RatingState state = filmCatalog.ratingState(entry, ratingSource, now);
+            switch (state) {
+                case SCORED: scored++; break;
+                case ACTIVE: active++; break;
+                case QUEUED: queued++; break;
+                case RETRY:
+                case UNAVAILABLE: retry++; break;
+                default: break;
+            }
+            guideItems.add(new GuideItem(entry.channel, entry.programme, entry, ratingSource, state, now));
+        }
+        long next = retry == 0 ? 0 : filmCatalog.nextRatingAttempt(now);
+        if (now >= nextProgressLog) {
+            nextProgressLog = now + 5_000L;
+            Diagnostics.log(this, "watch_progress", "source=" + ratingSource + " total=" + matches.size() + " scored=" + scored
+                    + " active=" + active + " queued=" + queued + " retry=" + retry
+                    + " batch_wait_s=" + (next == 0 ? 0 : (next - now + 999) / 1000));
         }
         String status = ratingName(ratingSource) + " · с оценкой " + scored + " из " + matches.size();
-        if (checking > 0) status += " · проверяем " + checking;
+        if (active > 0) status += " · проверяем " + active;
+        if (queued > 0) status += " · в очереди " + queued;
+        if (retry > 0) status += " · повторим " + retry;
         content.addView(text(this, "Интервалы по " + Airing.TIME_INTERVAL_MINUTES + " мин · внутри по рейтингу", 12, SECONDARY, 500), MATCH, WRAP);
         gap(content, 4);
         content.addView(text(this, status, 12, SECONDARY, 500), MATCH, WRAP);
+        if (next > 0) {
+            gap(content, 4);
+            content.addView(text(this, "Следующая попытка поиска около " + format(CLOCK, next), 12, SECONDARY, 500), MATCH, WRAP);
+        }
         gap(content, 8);
     }
 
     private static final class GuideItem {
-        static final GuideItem HEADER = new GuideItem(null, null, null, null, false, 0);
+        static final GuideItem HEADER = new GuideItem(null, null, null, null, RatingState.MISSING, 0);
         final Playlist.Entry channel;
         final Guide.Programme programme;
         final Airing.Entry broadcast;
         final Airing.Sort source;
-        final boolean checking;
+        final RatingState ratingState;
         final long now;
 
         GuideItem(Playlist.Entry channel, Guide.Programme programme, Airing.Entry broadcast,
-                  Airing.Sort source, boolean checking, long now) {
+                  Airing.Sort source, RatingState ratingState, long now) {
             this.channel = channel;
             this.programme = programme;
             this.broadcast = broadcast;
             this.source = source;
-            this.checking = checking;
+            this.ratingState = ratingState;
             this.now = now;
         }
     }
@@ -779,7 +822,7 @@ public final class MainActivity extends Activity {
             if (previous.programme != next.programme) return false;
             if (next.programme != null && previous.now / DISPLAY_REFRESH != next.now / DISPLAY_REFRESH) return false;
             if (next.broadcast == null) return true;
-            if (previous.source != next.source || previous.checking != next.checking) return false;
+            if (previous.source != next.source || previous.ratingState != next.ratingState) return false;
             Airing.Info a = previous.broadcast.info, b = next.broadcast.info;
             return a.imdb == b.imdb && a.kp == b.kp && a.kind.equals(b.kind) && a.year == b.year
                     && a.name.equals(b.name) && a.description.equals(b.description) && a.poster.equals(b.poster)
@@ -890,7 +933,7 @@ public final class MainActivity extends Activity {
             channel.setText(getString(R.string.channel_and_time, entry.channel.title, programmeTime(entry.programme)));
             time.setText(airTime(entry.programme, item.now));
             boolean rated = item.source.score(info) > 0;
-            ratings.setText(cardRatings(entry, item.source, item.checking));
+            ratings.setText(cardRatings(entry, item.source, item.ratingState));
             ratings.setTextColor(color(MainActivity.this, rated ? MINT : SECONDARY));
             description.setText(info.description);
             description.setVisibility(info.description.isEmpty() ? View.GONE : View.VISIBLE);
@@ -996,21 +1039,27 @@ public final class MainActivity extends Activity {
                 .setPositiveButton("Смотреть эфир", (dialog, button) -> play(entry.channel)).show();
     }
 
-    private static String cardRatings(Airing.Entry entry, Airing.Sort source, boolean checking) {
+    private static String cardRatings(Airing.Entry entry, Airing.Sort source, RatingState state) {
         Airing.Sort other = source == Airing.Sort.IMDB ? Airing.Sort.KINOPOISK : Airing.Sort.IMDB;
-        String label = ratingText(source, source.score(entry.info), checking);
+        String label = ratingText(source, source.score(entry.info), state);
         double otherScore = other.score(entry.info);
-        return otherScore > 0 ? label + " · " + ratingText(other, otherScore, false) : label;
+        return otherScore > 0 ? label + " · " + ratingText(other, otherScore, RatingState.SCORED) : label;
     }
 
-    private static String ratingText(Airing.Sort source, double score, boolean checking) {
+    private static String ratingText(Airing.Sort source, double score, RatingState state) {
         if (score > 0) return ratingName(source) + " " + String.format(RU, "%.1f", score);
-        return ratingName(source) + (checking ? " · проверяем…" : " · нет оценки");
+        switch (state) {
+            case ACTIVE: return ratingName(source) + " · проверяем…";
+            case QUEUED: return ratingName(source) + " · в очереди";
+            case RETRY:
+            case UNAVAILABLE: return ratingName(source) + " · данные недоступны";
+            default: return ratingName(source) + " · нет оценки";
+        }
     }
 
     private void setDetailRating(TextView label, Airing.Entry entry, Airing.Sort source, long now) {
         boolean inGuide = source.score(entry.original) > 0;
-        String score = ratingText(source, source.score(entry.info), filmCatalog.checkingRating(entry, source, now));
+        String score = ratingText(source, source.score(entry.info), filmCatalog.ratingState(entry, source, now));
         label.setText(inGuide ? getString(R.string.rating_from_guide, score) : score);
         label.setTextColor(color(this, source.score(entry.info) > 0 ? MINT : SECONDARY));
     }
@@ -1059,6 +1108,20 @@ public final class MainActivity extends Activity {
         return button;
     }
 
+    @Override public boolean dispatchKeyEvent(KeyEvent event) {
+        int key = event.getKeyCode();
+        if (remoteLayout && (key == KeyEvent.KEYCODE_DPAD_CENTER || key == KeyEvent.KEYCODE_ENTER
+                || key == KeyEvent.KEYCODE_NUMPAD_ENTER)) {
+            View focus = getCurrentFocus();
+            Object tag = focus == null ? null : focus.getTag();
+            if ("sort-rating".equals(tag) || "sort-time".equals(tag)) {
+                if (event.getAction() == KeyEvent.ACTION_UP && !event.isCanceled()) focus.performClick();
+                return true;
+            }
+        }
+        return super.dispatchKeyEvent(event);
+    }
+
     private void showSort(boolean ratings) {
         Airing.Sort[] options = ratings ? new Airing.Sort[]{Airing.Sort.IMDB, Airing.Sort.KINOPOISK}
                 : new Airing.Sort[]{Airing.Sort.NEWEST, Airing.Sort.LONGEST, Airing.Sort.ENDING};
@@ -1068,7 +1131,7 @@ public final class MainActivity extends Activity {
             labels[i] = options[i].label;
             if ((ratings ? ratingSource : timeOrder) == options[i]) checked = i;
         }
-        new AlertDialog.Builder(this).setTitle(ratings ? "По рейтингу" : "По времени эфира")
+        AlertDialog choices = new AlertDialog.Builder(this).setTitle(ratings ? "По рейтингу" : "По времени эфира")
                 .setSingleChoiceItems(labels, checked, (dialog, selected) -> {
                     if (ratings) {
                         ratingSource = options[selected];
@@ -1080,7 +1143,13 @@ public final class MainActivity extends Activity {
                     dialog.dismiss();
                     limit = PAGE_SIZE;
                     render(false);
-                }).setNegativeButton("Закрыть", null).show();
+                }).setNegativeButton("Закрыть", null).create();
+        int selection = Math.max(0, checked);
+        if (remoteLayout) choices.setOnShowListener(dialog -> {
+            choices.getListView().requestFocus();
+            choices.getListView().setSelection(selection);
+        });
+        choices.show();
     }
 
     private void showThemes() {
@@ -1229,10 +1298,12 @@ public final class MainActivity extends Activity {
 
     private int liveGroupIndex() {
         Playlist playlist = catalog.playlist;
-        if (playlist != groupedPlaylist) {
+        List<Playlist.Entry> recent = store.recentChannels(catalog);
+        if (playlist != groupedPlaylist || recent.size() != recentChannels.size()) {
+            liveGroups = LiveBrowser.groups(playlist.channels, recent.size());
             groupedPlaylist = playlist;
-            liveGroups = LiveBrowser.groups(playlist.channels);
         }
+        recentChannels = recent;
         for (int i = 0; i < liveGroups.size(); i++) {
             if (java.util.Objects.equals(liveGroup, liveGroups.get(i).key)) return i;
         }
@@ -1251,8 +1322,9 @@ public final class MainActivity extends Activity {
     private List<Playlist.Entry> liveMatches(long now) {
         List<Playlist.Entry> matches = new ArrayList<>();
         String term = Playlist.searchKey(query);
-        for (Playlist.Entry channel : catalog.playlist.channels) {
-            if (liveGroup != null && !liveGroup.equals(channel.group)) continue;
+        boolean recent = LiveBrowser.RECENT.equals(liveGroup);
+        for (Playlist.Entry channel : recent ? recentChannels : catalog.playlist.channels) {
+            if (!recent && liveGroup != null && !liveGroup.equals(channel.group)) continue;
             if (channel.searchText.contains(term)) matches.add(channel);
             else {
                 Guide.Programme programme = guide.current(channel, now);
@@ -1312,12 +1384,14 @@ public final class MainActivity extends Activity {
         for (Playlist.Entry channel : matches) {
             Guide.Programme programme = guide.current(channel, now);
             if (programme != null) covered++;
-            guideItems.add(new GuideItem(channel, programme, null, null, false, now));
+            guideItems.add(new GuideItem(channel, programme, null, null, RatingState.MISSING, now));
         }
         liveStatus(matches.size(), covered);
         gap(content, 14);
         if (matches.isEmpty()) {
-            empty("search", "Ничего не найдено", "Попробуйте другое название канала или передачи.", null, null);
+            if (LiveBrowser.RECENT.equals(liveGroup) && recentChannels.isEmpty())
+                empty("live", "История просмотров пуста", "Здесь будут последние 20 просмотренных каналов.", null, null);
+            else empty("search", "Ничего не найдено", "Попробуйте другое название канала или передачи.", null, null);
             return;
         }
     }
@@ -1444,7 +1518,7 @@ public final class MainActivity extends Activity {
         details.addView(description, MATCH, WRAP);
         scrollDescription.addView(details, MATCH, WRAP);
 
-        Airing.Info original = Airing.describe(channel, programme);
+        Airing.Info original = guide.metadata(channel, programme);
         Airing.Entry entry = new Airing.Entry(channel, programme, original);
         boolean canEnrich = original.kind != Airing.Kind.OTHER;
         refreshGuideProgramme = () -> {
@@ -1553,9 +1627,52 @@ public final class MainActivity extends Activity {
         }
         content.addView(epg, MATCH, WRAP);
         gap(content, 22);
+        panelTitle("Настройки плеера", "play");
+        content.addView(action("Прозрачность поверх видео · " + store.playbackTransparency() + "%", "theme", false,
+                this::showPlaybackTransparency), MATCH, dp(this, 46));
+        gap(content, 22);
+        panelTitle("IMDb и диагностика", "file");
+        content.addView(action("Сохранить журнал диагностики", "file", false, this::chooseDiagnosticsFile), MATCH, dp(this, 46));
+        gap(content, 22);
         panelTitle("Оформление", "theme");
         int selected = Math.max(0, java.util.Arrays.asList(THEME_KEYS).indexOf(store.theme()));
         content.addView(action(THEME_NAMES[selected], "theme", false, this::showThemes), MATCH, dp(this, 46));
+    }
+
+    private void showPlaybackTransparency() {
+        SeekBar slider = new SeekBar(this);
+        slider.setMax(70);
+        slider.setProgress(store.playbackTransparency());
+        slider.setKeyProgressIncrement(5);
+        slider.setContentDescription("Прозрачность интерфейса поверх видео");
+        TextView value = text(this, getString(R.string.percent_value, slider.getProgress()), 16, WHITE, 500);
+        slider.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override public void onProgressChanged(SeekBar bar, int progress, boolean fromUser) {
+                value.setText(getString(R.string.percent_value, progress));
+            }
+            @Override public void onStartTrackingTouch(SeekBar bar) { }
+            @Override public void onStopTrackingTouch(SeekBar bar) { }
+        });
+        LinearLayout body = column(this);
+        padding(body, 20, 12, 20, 6);
+        body.addView(value, MATCH, WRAP);
+        body.addView(slider, MATCH, dp(this, 48));
+        AlertDialog dialog = new AlertDialog.Builder(this).setTitle("Прозрачность поверх видео").setView(body)
+                .setPositiveButton("Сохранить", (window, button) -> {
+                    store.setPlaybackTransparency(slider.getProgress());
+                    render(true);
+                }).setNegativeButton("Отмена", null).create();
+        dialog.setOnShowListener(window -> slider.requestFocus());
+        dialog.show();
+    }
+
+    private void chooseDiagnosticsFile() {
+        Intent picker = new Intent(Intent.ACTION_CREATE_DOCUMENT).setType("text/plain").addCategory(Intent.CATEGORY_OPENABLE)
+                .putExtra(Intent.EXTRA_TITLE, "Efir-diagnostics-" + System.currentTimeMillis() + ".txt");
+        try { startActivityForResult(picker, DIAGNOSTICS_PICKER); }
+        catch (android.content.ActivityNotFoundException ignored) {
+            Toast.makeText(this, "На устройстве нет приложения для сохранения файлов.", Toast.LENGTH_LONG).show();
+        }
     }
 
     private void showGuideRefresh() {
@@ -1659,6 +1776,15 @@ public final class MainActivity extends Activity {
 
     @Override protected void onActivityResult(int requestCode, int resultCode, Intent result) {
         super.onActivityResult(requestCode, resultCode, result);
+        if (requestCode == DIAGNOSTICS_PICKER) {
+            if (resultCode == RESULT_OK && result != null && result.getData() != null) {
+                Diagnostics.export(this, result.getData(), success -> runOnUiThread(() -> {
+                    if (!isDestroyed()) Toast.makeText(this, success ? "Журнал сохранён" : "Не удалось сохранить журнал",
+                            Toast.LENGTH_SHORT).show();
+                }));
+            }
+            return;
+        }
         if (requestCode != FILE_PICKER || resultCode != RESULT_OK || result == null || result.getData() == null || catalogWorking) return;
         Uri uri = result.getData();
         Store.Source previous = savedSource;
@@ -1738,6 +1864,7 @@ public final class MainActivity extends Activity {
         if (entry.kind == Playlist.Kind.LIVE) {
             Guide.Programme current = guide.current(entry, System.currentTimeMillis());
             if (current != null) player.putExtra("description", current.title);
+            if (catalog != null) player.putExtra("source_id", catalog.source.id);
         }
         startActivity(player);
     }
