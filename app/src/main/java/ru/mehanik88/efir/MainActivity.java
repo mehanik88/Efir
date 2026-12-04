@@ -114,7 +114,7 @@ public final class MainActivity extends Activity {
     private List<Show> movies = new ArrayList<>(), series = new ArrayList<>();
     private long guideCheckedAt;
     private volatile int guideGeneration;
-    private boolean guideWorking, catalogWorking, searching, visible, playlistMode, sideNav, television, remoteLayout, inlineWatchControls;
+    private boolean guideWorking, catalogWorking, searching, visible, playlistMode, compactNav, television, remoteLayout, inlineWatchControls;
     private int tab, watchFilter, limit = PAGE_SIZE, gridColumns = 1;
     private Airing.Sort timeOrder, ratingSource;
     private Store.GuideRefresh guideRefresh;
@@ -127,7 +127,7 @@ public final class MainActivity extends Activity {
     private List<Playlist.Entry> recentChannels = new ArrayList<>();
     private List<LiveBrowser.Group> liveGroups = new ArrayList<>();
     private String liveGroup, liveChannel;
-    private boolean landscape;
+    private boolean landscape, narrowContent, showLivePanes;
     private String query = "", sourceError = "";
     private LinearLayout shell, page, toolbar, content, scrollContent, guideHeader, nav;
     private ScrollView scroll;
@@ -180,7 +180,8 @@ public final class MainActivity extends Activity {
         }
         FrameLayout root = new FrameLayout(this);
         root.setBackgroundColor(color(this, BG));
-        shell = column(this);
+        shell = row(this);
+        shell.setLayoutDirection(View.LAYOUT_DIRECTION_LTR);
         root.addView(shell, new FrameLayout.LayoutParams(MATCH, MATCH));
         page = column(this);
         toolbar = row(this);
@@ -218,8 +219,11 @@ public final class MainActivity extends Activity {
         View browser = liveBrowser.view();
         browser.setVisibility(View.GONE);
         page.addView(browser, new LinearLayout.LayoutParams(MATCH, 0, 1));
-        nav = row(this);
+        nav = column(this);
+        nav.setGravity(Gravity.TOP | Gravity.CENTER_HORIZONTAL);
         nav.setBackgroundColor(color(this, NAV));
+        shell.addView(nav, dp(this, 56), MATCH);
+        shell.addView(page, new LinearLayout.LayoutParams(0, MATCH, 1));
         arrange(getResources().getConfiguration());
         Diagnostics.log(this, "input_layout", "remote=" + remoteLayout + " leanback=" + television);
         root.setOnApplyWindowInsetsListener((view, insets) -> {
@@ -257,29 +261,23 @@ public final class MainActivity extends Activity {
         int width = configuration.screenWidthDp;
         remoteLayout = configuration.touchscreen == Configuration.TOUCHSCREEN_NOTOUCH
                 || !getPackageManager().hasSystemFeature(PackageManager.FEATURE_TOUCHSCREEN);
-        sideNav = remoteLayout || tab != LIVE && landscape && width >= 480;
-        int navWidth = remoteLayout ? 56 : 132;
-        int usableWidth = width - (sideNav ? navWidth : 0);
+        compactNav = remoteLayout || television || width < 600
+                || configuration.smallestScreenWidthDp > 0 && configuration.smallestScreenWidthDp < 600;
+        int navWidth = compactNav ? 56 : 132;
+        nav.setLayoutParams(new LinearLayout.LayoutParams(dp(this, navWidth), MATCH));
+        int usableWidth = width - navWidth;
+        narrowContent = usableWidth < 360;
+        showLivePanes = remoteLayout || (landscape && usableWidth >= 450);
         gridColumns = usableWidth >= 1000 ? 3 : usableWidth >= 580 ? 2 : 1;
-        inlineWatchControls = sideNav && usableWidth >= 450;
-        shell.removeAllViews();
-        shell.setOrientation(sideNav ? LinearLayout.HORIZONTAL : LinearLayout.VERTICAL);
-        nav.setOrientation(sideNav ? LinearLayout.VERTICAL : LinearLayout.HORIZONTAL);
-        nav.setGravity(sideNav ? Gravity.TOP | Gravity.CENTER_HORIZONTAL : Gravity.CENTER_VERTICAL);
-        int horizontal = television ? 26 : 20;
+        inlineWatchControls = usableWidth >= 450;
+        int horizontal = television ? 26 : narrowContent ? 12 : 20;
+        int top = landscape || remoteLayout ? 8 : 15;
         toolbar.setLayoutParams(new LinearLayout.LayoutParams(MATCH, dp(this, landscape ? 52 : 60)));
         padding(toolbar, horizontal, landscape ? 3 : 6, horizontal, landscape ? 3 : 6);
-        padding(scrollContent, horizontal, sideNav ? 8 : 15, horizontal, 28);
-        padding(guideHeader, 0, sideNav ? 8 : 15, 0, 0);
+        padding(scrollContent, horizontal, top, horizontal, 28);
+        padding(guideHeader, 0, top, 0, 0);
         padding(guideList, horizontal - 5, 0, horizontal - 5, 28);
         guideLayout.setSpanCount(gridColumns);
-        if (sideNav) {
-            shell.addView(nav, dp(this, navWidth), MATCH);
-            shell.addView(page, new LinearLayout.LayoutParams(0, MATCH, 1));
-        } else {
-            shell.addView(page, new LinearLayout.LayoutParams(MATCH, 0, 1));
-            shell.addView(nav, MATCH, dp(this, landscape ? 51 : 70));
-        }
     }
 
     private boolean showingGuide() { return tab == LIVE || tab == WATCH && !playlistMode; }
@@ -485,13 +483,11 @@ public final class MainActivity extends Activity {
     private void selectTab(int next) {
         if (next == tab && !searching) return;
         hideKeyboard();
-        boolean liveLayoutChanged = landscape && (tab == LIVE || next == LIVE);
         boolean restoreNavFocus = nav.hasFocus() && !nav.isInTouchMode();
         tab = next;
         searching = false;
         query = "";
         limit = PAGE_SIZE;
-        if (liveLayoutChanged) arrange(getResources().getConfiguration());
         renderBar();
         renderNav();
         render(false);
@@ -550,25 +546,26 @@ public final class MainActivity extends Activity {
     private void renderNav() {
         boolean restoreFocus = nav.hasFocus() && !nav.isInTouchMode();
         nav.removeAllViews();
-        padding(nav, sideNav ? 8 : 13, sideNav ? 16 : landscape ? 3 : 7, sideNav ? 8 : 13, landscape && !sideNav ? 3 : 6);
+        int inset = compactNav && !remoteLayout ? 4 : 8;
+        padding(nav, inset, 16, inset, 6);
         for (int i = 0; i < TAB_NAMES.length; i++) {
             int selected = i;
-            if (i > 0) gap(nav, sideNav ? 8 : 5);
-            boolean horizontal = landscape && !sideNav;
-            LinearLayout button = horizontal ? row(this) : column(this);
+            if (i > 0) gap(nav, 8);
+            LinearLayout button = column(this);
             button.setGravity(Gravity.CENTER);
             int color = i == tab ? MINT : SECONDARY;
             button.addView(new Ui.Icon(this, TAB_ICONS[i], color, 21), dp(this, 25), dp(this, 24));
-            if (remoteLayout) button.setContentDescription(TAB_NAMES[i]);
-            else {
-                gap(button, horizontal ? 7 : 4);
-                button.addView(text(this, TAB_NAMES[i], sideNav || horizontal ? 13 : 11, color, 500), WRAP, WRAP);
+            if (compactNav) {
+                button.setContentDescription(TAB_NAMES[i]);
+                if (!remoteLayout) button.setTooltipText(TAB_NAMES[i]);
+            } else {
+                gap(button, 4);
+                button.addView(text(this, TAB_NAMES[i], 13, color, 500), WRAP, WRAP);
             }
             click(button, i == tab ? MINT_PANEL : NAV, 17, 0, () -> selectTab(selected));
             button.setSelected(i == tab);
             button.setTag("tab-" + i);
-            if (sideNav) nav.addView(button, MATCH, dp(this, remoteLayout ? 48 : 66));
-            else nav.addView(button, new LinearLayout.LayoutParams(0, MATCH, 1));
+            nav.addView(button, MATCH, dp(this, compactNav ? 48 : 66));
             if (i == tab && restoreFocus) button.requestFocus();
         }
     }
@@ -595,7 +592,7 @@ public final class MainActivity extends Activity {
     }
 
     private void render(boolean preservePosition) {
-        boolean browser = (landscape || remoteLayout) && tab == LIVE && catalog != null && !catalog.playlist.channels.isEmpty();
+        boolean browser = showLivePanes && tab == LIVE && catalog != null && !catalog.playlist.channels.isEmpty();
         boolean cards = !browser && catalog != null && showingGuide();
         liveBrowser.view().setVisibility(browser ? View.VISIBLE : View.GONE);
         guideList.setVisibility(cards ? View.VISIBLE : View.GONE);
@@ -637,12 +634,13 @@ public final class MainActivity extends Activity {
     }
 
     private void title(String name, String description) {
-        content.addView(text(this, name, sideNav ? 28 : 32, WHITE, 700), MATCH, WRAP);
+        boolean compact = narrowContent || landscape || remoteLayout;
+        content.addView(text(this, name, compact ? 28 : 32, WHITE, 700), MATCH, WRAP);
         if (!description.isEmpty()) {
-            gap(content, sideNav ? 5 : 7);
+            gap(content, compact ? 5 : 7);
             content.addView(text(this, description, 14, SECONDARY, 400), MATCH, WRAP);
         }
-        gap(content, sideNav ? 12 : 21);
+        gap(content, compact ? 12 : 21);
     }
 
     private void renderWatch(boolean preservePosition) {
@@ -961,7 +959,7 @@ public final class MainActivity extends Activity {
             summary.setContentDescription(info.name + ". " + entry.channel.title + ". Подробнее");
             play.setTag("broadcast-play-" + entry.rowKey());
             play.setContentDescription("Смотреть эфир. " + entry.channel.title + ". " + info.name);
-            int coverWidth = gridColumns > 1 ? 70 : 82;
+            int coverWidth = gridColumns > 1 || narrowContent ? 70 : 82;
             ViewGroup.LayoutParams coverParams = cover.frame.getLayoutParams();
             if (coverParams.width != dp(MainActivity.this, coverWidth)) {
                 coverParams.width = dp(MainActivity.this, coverWidth);
