@@ -34,3 +34,9 @@ IPTV-плеер для Android 9 (API 28) и новее. Интерфейс на
 ## Сборка
 
 Требуются JDK 17 и Android SDK Platform 35 с Build Tools 35.0.0. Откройте проект в Android Studio или выполните `./gradlew :app:assembleDebug`. APK появится в `app/build/outputs/apk/debug/`.
+
+## Релизы
+
+Подписанные APK и описания версий доступны в [GitHub Releases](https://github.com/mehanik88/Efir/releases). Начиная с 1.3.16 идентификатор приложения — `ru.mehanik88.efir`. Android устанавливает его отдельно от старой версии.
+
+Для выпуска новой версии обновите `versionName` и `versionCode` в `app/build.gradle`, добавьте раздел `## X.Y.Z` в `docs/DEVELOPMENT.md` и отправьте тег `vX.Y.Z`. GitHub Actions соберёт APK, подпишет его ключом владельца и приложит к релизу описание изменений. Сборка использует секреты репозитория `EFIR_SIGNING_KEY_B64` и `EFIR_SIGNING_PASSWORD`.

@@ -1,0 +1,72 @@
+name: Publish signed Android APK
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Prepare release notes
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          version="${GITHUB_REF_NAME#v}"
+          notes="$RUNNER_TEMP/efir-release-notes.md"
+          awk -v heading="## $version" '
+            $0 == heading { found = 1; next }
+            found && /^## / { exit }
+            found { print }
+          ' docs/DEVELOPMENT.md > "$notes"
+          grep -q '[^[:space:]]' "$notes"
+
+      - name: Build release APK
+        run: |
+          sdkmanager 'platforms;android-35' 'build-tools;35.0.0'
+          ./gradlew --no-daemon :app:assembleRelease
+
+      - name: Sign and verify APK
+        env:
+          EFIR_SIGNING_KEY_B64: ${{ secrets.EFIR_SIGNING_KEY_B64 }}
+          EFIR_SIGNING_PASSWORD: ${{ secrets.EFIR_SIGNING_PASSWORD }}
+        run: |
+          set -euo pipefail
+          : "${EFIR_SIGNING_KEY_B64:?Set the EFIR_SIGNING_KEY_B64 repository secret}"
+          : "${EFIR_SIGNING_PASSWORD:?Set the EFIR_SIGNING_PASSWORD repository secret}"
+          umask 077
+          keystore="$(mktemp "$RUNNER_TEMP/efir-signing.XXXXXX.p12")"
+          trap 'rm -f -- "$keystore"' EXIT
+          printf '%s' "$EFIR_SIGNING_KEY_B64" | base64 --decode > "$keystore"
+          unset EFIR_SIGNING_KEY_B64
+          tools="$ANDROID_HOME/build-tools/35.0.0"
+          version="${GITHUB_REF_NAME#v}"
+          signed="$RUNNER_TEMP/Efir-$version.apk"
+          "$tools/apksigner" sign --ks "$keystore" --ks-type PKCS12 \
+            --ks-pass env:EFIR_SIGNING_PASSWORD --out "$signed" \
+            app/build/outputs/apk/release/app-release-unsigned.apk
+          "$tools/apksigner" verify --verbose "$signed"
+          badging="$("$tools/aapt" dump badging "$signed")"
+          [[ "$badging" == "package: name='ru.mehanik88.efir' "* ]]
+          [[ "$badging" == *" versionName='$version' "* ]]
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          gh release create "$GITHUB_REF_NAME" "$RUNNER_TEMP/Efir-$version.apk" \
+            --verify-tag --title "Эфир $version" --notes-file "$RUNNER_TEMP/efir-release-notes.md"

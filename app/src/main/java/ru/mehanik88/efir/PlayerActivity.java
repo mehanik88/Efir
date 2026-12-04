@@ -1,4 +1,4 @@
-package app.efir.iptv;
+package ru.mehanik88.efir;
 
 import android.app.Activity;
 import android.app.AlertDialog;
@@ -47,7 +47,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.Locale;
 
-import static app.efir.iptv.Ui.*;
+import static ru.mehanik88.efir.Ui.*;
 
 @OptIn(markerClass = UnstableApi.class)
 public final class PlayerActivity extends Activity {

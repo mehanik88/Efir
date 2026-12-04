@@ -1,4 +1,4 @@
-package app.efir.iptv;
+package ru.mehanik88.efir;
 
 import android.content.Context;
 import android.view.Gravity;
@@ -9,7 +9,7 @@ import android.widget.TextView;
 
 import java.util.Locale;
 
-import static app.efir.iptv.Ui.*;
+import static ru.mehanik88.efir.Ui.*;
 
 final class ChannelLogo extends FrameLayout {
     private final Posters images;

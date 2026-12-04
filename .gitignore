@@ -5,3 +5,11 @@ local.properties
 *.iml
 
 /artifacts/
+
+# Local Android signing files
+*.p12
+*.pfx
+*.jks
+*.keystore
+keystore.properties
+signing.properties

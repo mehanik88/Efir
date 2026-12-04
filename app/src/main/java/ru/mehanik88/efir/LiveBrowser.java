@@ -1,4 +1,4 @@
-package app.efir.iptv;
+package ru.mehanik88.efir;
 
 import android.content.Context;
 import android.view.Gravity;
@@ -17,7 +17,7 @@ import java.util.Map;
 import java.util.function.Consumer;
 import java.util.function.BiConsumer;
 
-import static app.efir.iptv.Ui.*;
+import static ru.mehanik88.efir.Ui.*;
 
 final class LiveBrowser {
     static final String RECENT = "\nrecent";

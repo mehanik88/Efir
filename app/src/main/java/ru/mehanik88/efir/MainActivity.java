@@ -1,4 +1,4 @@
-package app.efir.iptv;
+package ru.mehanik88.efir;
 
 import android.app.Activity;
 import android.app.AlertDialog;
@@ -62,9 +62,9 @@ import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
-import app.efir.iptv.FilmCatalog.RatingState;
+import ru.mehanik88.efir.FilmCatalog.RatingState;
 
-import static app.efir.iptv.Ui.*;
+import static ru.mehanik88.efir.Ui.*;
 
 public final class MainActivity extends Activity {
     private static final int WATCH = 0, LIVE = 1, SOURCES = 2;
@@ -534,7 +534,7 @@ public final class MainActivity extends Activity {
             return;
         }
         ImageView logo = new ImageView(this);
-        logo.setImageResource(app.efir.iptv.R.drawable.ic_launcher);
+        logo.setImageResource(ru.mehanik88.efir.R.drawable.ic_launcher);
         logo.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
         toolbar.addView(logo, dp(this, 37), dp(this, 37));
         gap(toolbar, 8);

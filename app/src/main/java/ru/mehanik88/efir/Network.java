@@ -1,4 +1,4 @@
-package app.efir.iptv;
+package ru.mehanik88.efir;
 
 import java.io.BufferedInputStream;
 import java.io.FilterInputStream;
