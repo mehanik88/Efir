@@ -48,19 +48,22 @@ final class LiveBrowser {
     static String channelKey(Playlist.Entry channel) { return Guide.key(channel) + "\n" + channel.group; }
 
     private final Context context;
+    private final Posters channelLogos;
     private final Rows<Group> groupRows;
     private final Rows<Playlist.Entry> channelRows;
     private final Rows<Guide.Programme> programmeRows;
     private final LinearLayout root;
     private final TextView channelTitle, guideStatus;
+    private final ChannelLogo selectedLogo;
     private final View watch, refresh;
     private Guide guide = new Guide();
     private long now;
     private Playlist.Entry selected;
 
-    LiveBrowser(Context context, Consumer<String> selectGroup, Consumer<Playlist.Entry> selectChannel,
+    LiveBrowser(Context context, Posters channelLogos, Consumer<String> selectGroup, Consumer<Playlist.Entry> selectChannel,
                 Consumer<Playlist.Entry> play, BiConsumer<Playlist.Entry, Guide.Programme> showProgramme, Runnable refreshGuide) {
         this.context = context;
+        this.channelLogos = channelLogos;
         root = row(context);
         root.setGravity(Gravity.TOP);
         root.setLayoutDirection(View.LAYOUT_DIRECTION_LTR);
@@ -69,7 +72,7 @@ final class LiveBrowser {
         channelRows = new Rows<>(channel -> channel.title, channel -> {
             Guide.Programme programme = guide.current(channel, now);
             return programme == null ? "" : programme.title;
-        }, false);
+        }, false, channel -> channel);
         programmeRows = new Rows<>(programme -> {
             String time = MainActivity.format(MainActivity.CLOCK, programme.start) + "–" + MainActivity.format(MainActivity.CLOCK, programme.end);
             return (programme.isOn(now) ? "Сейчас · " : MainActivity.format(MainActivity.SHORT_DATE, programme.start) + " · ")
@@ -98,8 +101,14 @@ final class LiveBrowser {
         schedule.addView(top, MATCH, WRAP);
         channelTitle = text(context, "", 15, MINT, 700);
         channelTitle.setMaxLines(2);
-        padding(channelTitle, 12, 5, 8, 8);
-        schedule.addView(channelTitle, MATCH, WRAP);
+        LinearLayout station = row(context);
+        station.setGravity(Gravity.CENTER_VERTICAL);
+        padding(station, 12, 5, 8, 8);
+        selectedLogo = new ChannelLogo(context, channelLogos, 12);
+        station.addView(selectedLogo, dp(context, 34), dp(context, 34));
+        gap(station, 8);
+        station.addView(channelTitle, new LinearLayout.LayoutParams(0, WRAP, 1));
+        schedule.addView(station, MATCH, WRAP);
         guideStatus = text(context, "", 13, SECONDARY, 400);
         padding(guideStatus, 12, 8, 12, 12);
         schedule.addView(guideStatus, MATCH, WRAP);
@@ -141,6 +150,9 @@ final class LiveBrowser {
         if (channelIndex >= 0 && (channelIndex < channelRows.list.getFirstVisiblePosition()
                 || channelIndex > channelRows.list.getLastVisiblePosition())) channelRows.list.setSelection(channelIndex);
         channelTitle.setText(selected == null ? "Выберите канал" : selected.title);
+        selectedLogo.setVisibility(selected == null ? View.GONE : View.VISIBLE);
+        if (selected == null) selectedLogo.bind("", "", "");
+        else selectedLogo.bind(selected.title, guide.logo(selected), selected.logo);
         watch.setVisibility(selected == null ? View.GONE : View.VISIBLE);
         if (refresh != null) {
             refresh.setEnabled(!loading);
@@ -188,14 +200,21 @@ final class LiveBrowser {
     private final class Rows<T> extends BaseAdapter {
         private final java.util.function.Function<T, String> title, detail;
         private final boolean expanded;
+        private final java.util.function.Function<T, Playlist.Entry> station;
         private List<T> items = Collections.emptyList();
         private int selected = -1;
         private ListView list;
 
         Rows(java.util.function.Function<T, String> title, java.util.function.Function<T, String> detail, boolean expanded) {
+            this(title, detail, expanded, null);
+        }
+
+        Rows(java.util.function.Function<T, String> title, java.util.function.Function<T, String> detail,
+             boolean expanded, java.util.function.Function<T, Playlist.Entry> station) {
             this.title = title;
             this.detail = detail;
             this.expanded = expanded;
+            this.station = station;
         }
 
         void set(List<T> next, int selected, boolean refresh) {
@@ -212,23 +231,34 @@ final class LiveBrowser {
         @Override public View getView(int position, View recycled, ViewGroup parent) {
             Lines lines;
             if (recycled == null) {
-                LinearLayout item = column(context);
+                LinearLayout item = row(context);
                 item.setGravity(Gravity.CENTER_VERTICAL);
                 item.setMinimumHeight(dp(context, 49));
                 padding(item, 10, 7, 9, 7);
                 TextView head = text(context, "", 14, WHITE, 700);
                 head.setMaxLines(3);
                 head.setEllipsize(android.text.TextUtils.TruncateAt.END);
-                item.addView(head, MATCH, WRAP);
+                LinearLayout copy = column(context);
+                copy.addView(head, MATCH, WRAP);
                 TextView body = text(context, "", 12, SECONDARY, 400);
                 body.setMaxLines(expanded ? 5 : 2);
                 body.setEllipsize(android.text.TextUtils.TruncateAt.END);
                 padding(body, 0, 4, 0, 0);
-                item.addView(body, MATCH, WRAP);
-                lines = new Lines(item, head, body);
+                copy.addView(body, MATCH, WRAP);
+                ChannelLogo logo = station == null ? null : new ChannelLogo(context, channelLogos, 11);
+                if (logo != null) {
+                    item.addView(logo, dp(context, 31), dp(context, 31));
+                    gap(item, 7);
+                }
+                item.addView(copy, new LinearLayout.LayoutParams(0, WRAP, 1));
+                lines = new Lines(item, head, body, logo);
                 item.setTag(lines);
             } else lines = (Lines) recycled.getTag();
             T item = getItem(position);
+            if (station != null) {
+                Playlist.Entry channel = station.apply(item);
+                lines.logo.bind(channel.title, guide.logo(channel), channel.logo);
+            }
             lines.head.setText(title.apply(item));
             String sub = detail.apply(item);
             lines.body.setText(sub);
@@ -241,6 +271,12 @@ final class LiveBrowser {
     private static final class Lines {
         final View root;
         final TextView head, body;
-        Lines(View root, TextView head, TextView body) { this.root = root; this.head = head; this.body = body; }
+        final ChannelLogo logo;
+        Lines(View root, TextView head, TextView body, ChannelLogo logo) {
+            this.root = root;
+            this.head = head;
+            this.body = body;
+            this.logo = logo;
+        }
     }
 }

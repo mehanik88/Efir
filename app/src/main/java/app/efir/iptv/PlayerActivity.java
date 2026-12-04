@@ -56,10 +56,26 @@ public final class PlayerActivity extends Activity {
             AspectRatioFrameLayout.RESIZE_MODE_ZOOM, AspectRatioFrameLayout.RESIZE_MODE_FILL};
     private ExoPlayer player;
     private Store store;
+    private Posters channelLogos;
+    private ChannelLogo headerLogo, fullLogo, bannerLogo;
+    private LinearLayout channelBanner;
+    private TextView bannerTitle, bannerDescription;
+    private boolean bannerRequested;
+    private final Runnable hideChannelBanner = () -> {
+        bannerRequested = false;
+        updateOverlay();
+    };
     private PlayerView surface;
     private FrameLayout root;
     private LinearLayout header, footer, errorPanel, fullControls;
-    private TextView errorText, title, fullTitle;
+    private TextView errorText, title, fullTitle, footerDescription, fullDescription;
+    private Playlist.Entry tunedChannel;
+    private final Runnable programmeTicker = new Runnable() {
+        @Override public void run() {
+            refreshProgramme();
+            root.postDelayed(this, 30_000L);
+        }
+    };
     private LinearLayout layout, channelOverlay;
     private LiveBrowser browser;
     private Store.Catalog catalog;
@@ -79,7 +95,15 @@ public final class PlayerActivity extends Activity {
                 .putExtra("description", entry.episodeLabel).putExtra("url", entry.url)
                 .putExtra("agent", entry.userAgent).putExtra("referer", entry.referer)
                 .putExtra("type", entry.type).putExtra("live", entry.kind == Playlist.Kind.LIVE)
-                .putExtra("channel_key", LiveBrowser.channelKey(entry)).putExtra("channel_group", entry.group);
+                .putExtra("playlist_logo", entry.logo).putExtra("channel_key", LiveBrowser.channelKey(entry)).putExtra("channel_group", entry.group);
+    }
+
+    static void putChannelInfo(Intent player, Playlist.Entry channel, Guide guide) {
+        Guide.Programme programme = guide.current(channel, System.currentTimeMillis());
+        player.putExtra("guide_logo", guide.logo(channel));
+        player.putExtra("channel_description", guide.description(channel));
+        player.putExtra("description", programme == null ? "" : programme.title);
+        player.putExtra("programme_summary", programme == null ? "" : programme.info.description);
     }
 
     @Override public void onCreate(Bundle state) {
@@ -97,6 +121,7 @@ public final class PlayerActivity extends Activity {
         }
         readStream();
         if (Playlist.resolve("", address).isEmpty()) { finish(); return; }
+        if (live) channelLogos = Posters.channelLogos(this);
         if (state != null) {
             position = state.getLong("position");
             playWhenReady = state.getBoolean("play", true);
@@ -146,6 +171,11 @@ public final class PlayerActivity extends Activity {
         padding(header, 14, 8, 14, 8);
         header.addView(iconButton("back", "Назад", this::finish), dp(this, 44), dp(this, 44));
         gap(header, 11);
+        if (live) {
+            headerLogo = new ChannelLogo(this, channelLogos, 12);
+            header.addView(headerLogo, dp(this, 32), dp(this, 32));
+            gap(header, 7);
+        }
         title = text(this, extra("title"), 17, WHITE, 700);
         title.setSingleLine();
         title.setEllipsize(TextUtils.TruncateAt.END);
@@ -167,18 +197,35 @@ public final class PlayerActivity extends Activity {
         surface.setShowSubtitleButton(true);
         surface.setFullscreenButtonClickListener(this::setFullScreen);
         stage.addView(surface, MATCH, MATCH);
-        fullControls = row(this);
+        fullControls = column(this);
         padding(fullControls, 14, 12, 14, 12);
-        fullControls.addView(iconButton("back", "Закрыть плеер", this::finish), dp(this, 48), dp(this, 48));
-        gap(fullControls, 9);
+        LinearLayout fullHeader = row(this);
+        fullHeader.setGravity(Gravity.CENTER_VERTICAL);
+        fullHeader.addView(iconButton("back", "Закрыть плеер", this::finish), dp(this, 48), dp(this, 48));
+        gap(fullHeader, 9);
+        if (live) {
+            fullLogo = new ChannelLogo(this, channelLogos, 13);
+            fullHeader.addView(fullLogo, dp(this, 35), dp(this, 35));
+            gap(fullHeader, 7);
+        }
         fullTitle = text(this, extra("title"), 16, WHITE, 700);
         fullTitle.setSingleLine();
         fullTitle.setTextColor(WHITE);
         fullTitle.setShadowLayer(dp(this, 3), 0, dp(this, 1), Color.BLACK);
         fullTitle.setEllipsize(TextUtils.TruncateAt.END);
-        fullControls.addView(fullTitle, new LinearLayout.LayoutParams(0, WRAP, 1));
-        fullControls.addView(iconButton("scale", "Размер изображения", this::showScale), dp(this, 48), dp(this, 48));
+        fullHeader.addView(fullTitle, new LinearLayout.LayoutParams(0, WRAP, 1));
+        fullHeader.addView(iconButton("scale", "Размер изображения", this::showScale), dp(this, 48), dp(this, 48));
+        fullControls.addView(fullHeader, MATCH, WRAP);
+        fullDescription = text(this, "", 14, WHITE, 500);
+        fullDescription.setTextColor(WHITE);
+        fullDescription.setShadowLayer(dp(this, 3), 0, dp(this, 1), Color.BLACK);
+        fullDescription.setMaxLines(3);
+        fullDescription.setEllipsize(TextUtils.TruncateAt.END);
+        padding(fullDescription, 9, 6, 9, 6);
+        fullDescription.setBackground(background(this, 0xb0000000, 8, 0));
+        fullControls.addView(fullDescription, WRAP, WRAP);
         stage.addView(fullControls, new FrameLayout.LayoutParams(MATCH, WRAP, Gravity.TOP));
+        if (live) addChannelBanner(stage);
         surface.setControllerVisibilityListener((PlayerView.ControllerVisibilityListener) visibility -> updateOverlay());
         errorPanel = column(this);
         errorPanel.setGravity(Gravity.CENTER_HORIZONTAL);
@@ -201,23 +248,85 @@ public final class PlayerActivity extends Activity {
         footer = column(this);
         footer.setBackgroundColor(Ui.day(this) ? color(this, BG) : Color.BLACK);
         padding(footer, 18, 12, 18, 19);
-        updateFooter();
-        layout.addView(footer, MATCH, WRAP);
-        setContentView(root);
-    }
-
-    private void updateFooter() {
-        footer.removeAllViews();
         if (live) {
             TextView label = text(this, "●  ПРЯМОЙ ЭФИР", 11, MINT, 700);
             label.setLetterSpacing(.08f);
             footer.addView(label, MATCH, WRAP);
         }
-        String description = extra("description");
-        if (!description.isEmpty()) {
-            if (live) gap(footer, 9);
-            footer.addView(text(this, description, 15, SECONDARY, 500), MATCH, WRAP);
+        footerDescription = text(this, "", 15, SECONDARY, 500);
+        if (live) {
+            padding(footerDescription, 0, 9, 0, 0);
+            footerDescription.setMaxLines(4);
+            footerDescription.setEllipsize(TextUtils.TruncateAt.END);
         }
+        footer.addView(footerDescription, MATCH, WRAP);
+        updateDescription();
+        layout.addView(footer, MATCH, WRAP);
+        setContentView(root);
+    }
+
+    private void addChannelBanner(FrameLayout stage) {
+        channelBanner = row(this);
+        channelBanner.setGravity(Gravity.CENTER_VERTICAL);
+        channelBanner.setBackground(background(this, 0xc8000000, 10, 0));
+        padding(channelBanner, 12, 9, 12, 9);
+        bannerLogo = new ChannelLogo(this, channelLogos, 14);
+        channelBanner.addView(bannerLogo, dp(this, 40), dp(this, 40));
+        gap(channelBanner, 10);
+        LinearLayout details = column(this);
+        bannerTitle = text(this, extra("title"), 16, WHITE, 700);
+        bannerTitle.setTextColor(WHITE);
+        bannerTitle.setSingleLine();
+        bannerTitle.setEllipsize(TextUtils.TruncateAt.END);
+        details.addView(bannerTitle, MATCH, WRAP);
+        bannerDescription = text(this, "", 13, WHITE, 500);
+        bannerDescription.setTextColor(WHITE);
+        bannerDescription.setMaxLines(3);
+        bannerDescription.setEllipsize(TextUtils.TruncateAt.END);
+        details.addView(bannerDescription, MATCH, WRAP);
+        channelBanner.addView(details, new LinearLayout.LayoutParams(0, WRAP, 1));
+        FrameLayout.LayoutParams params = new FrameLayout.LayoutParams(MATCH, WRAP, Gravity.TOP);
+        int margin = dp(this, 14);
+        params.setMargins(margin, margin, margin, 0);
+        stage.addView(channelBanner, params);
+        channelBanner.setVisibility(View.GONE);
+        bindChannelLogos();
+    }
+
+    private void showChannelBanner() {
+        if (channelBanner == null || !fullScreen) return;
+        bannerRequested = true;
+        root.removeCallbacks(hideChannelBanner);
+        root.postDelayed(hideChannelBanner, 5_000L);
+        updateOverlay();
+    }
+
+    private void bindChannelLogos() {
+        headerLogo.bind(extra("title"), extra("guide_logo"), extra("playlist_logo"));
+        fullLogo.bind(extra("title"), extra("guide_logo"), extra("playlist_logo"));
+        bannerLogo.bind(extra("title"), extra("guide_logo"), extra("playlist_logo"));
+    }
+
+    private void updateDescription() {
+        String title = extra("description");
+        String summary = extra("programme_summary");
+        if (summary.isEmpty()) summary = extra("channel_description");
+        String details = title.isEmpty() ? summary : summary.isEmpty() ? title : title + "\n" + summary;
+        footerDescription.setText(details);
+        footerDescription.setVisibility(details.isEmpty() ? View.GONE : View.VISIBLE);
+        fullDescription.setText(details);
+        fullDescription.setVisibility(live && !details.isEmpty() ? View.VISIBLE : View.GONE);
+        if (bannerDescription != null) {
+            bannerDescription.setText(details);
+            bannerDescription.setVisibility(details.isEmpty() ? View.GONE : View.VISIBLE);
+        }
+    }
+
+    private void refreshProgramme() {
+        if (tunedChannel == null) return;
+        putChannelInfo(getIntent(), tunedChannel, guide);
+        bindChannelLogos();
+        updateDescription();
     }
 
     @Override protected void onStart() {
@@ -250,6 +359,10 @@ public final class PlayerActivity extends Activity {
             }
         });
         prepare();
+        if (live) {
+            programmeTicker.run();
+            showChannelBanner();
+        }
     }
 
     private void prepare() {
@@ -278,6 +391,11 @@ public final class PlayerActivity extends Activity {
 
     @Override protected void onStop() {
         remoteKey = KeyEvent.KEYCODE_UNKNOWN;
+        if (root != null) {
+            root.removeCallbacks(programmeTicker);
+            root.removeCallbacks(hideChannelBanner);
+        }
+        bannerRequested = false;
         if (player != null) {
             position = player.getCurrentPosition();
             playWhenReady = player.getPlayWhenReady();
@@ -327,7 +445,10 @@ public final class PlayerActivity extends Activity {
     }
 
     private void updateOverlay() {
-        if (fullControls != null) fullControls.setVisibility(fullScreen && surface.isControllerFullyVisible() ? View.VISIBLE : View.GONE);
+        boolean controls = fullScreen && surface.isControllerFullyVisible();
+        if (fullControls != null) fullControls.setVisibility(controls ? View.VISIBLE : View.GONE);
+        if (channelBanner != null) channelBanner.setVisibility(fullScreen && !controls && bannerRequested && channelOverlay == null
+                ? View.VISIBLE : View.GONE);
     }
 
     private void showScale() {
@@ -431,6 +552,14 @@ public final class PlayerActivity extends Activity {
                 loadingChannels = false;
                 catalog = result;
                 guide = saved;
+                if (catalog != null) {
+                    List<Playlist.Entry> channels = catalog.playlist.channels;
+                    int current = channelIndex(channels);
+                    if (current >= 0) {
+                        tunedChannel = channels.get(current);
+                        refreshProgramme();
+                    }
+                }
                 if (openChannelsWhenLoaded) {
                     openChannelsWhenLoaded = false;
                     openChannels();
@@ -466,10 +595,9 @@ public final class PlayerActivity extends Activity {
         if (extra("channel_key").equals(LiveBrowser.channelKey(channel)) && address.equals(channel.url)
                 && extra("agent").equals(channel.userAgent) && extra("referer").equals(channel.referer)) return;
         String sourceId = extra("source_id");
-        Guide.Programme programme = guide.current(channel, System.currentTimeMillis());
         Intent next = intent(this, channel).putExtra("source_id", sourceId);
-        if (programme != null) next.putExtra("description", programme.title);
         setIntent(next);
+        tunedChannel = channel;
         store.rememberChannel(sourceId, extra("channel_key"));
         if (!keepCycle) recentCycle = Collections.emptyList();
         readStream();
@@ -478,7 +606,9 @@ public final class PlayerActivity extends Activity {
         triedHls = false;
         title.setText(channel.title);
         fullTitle.setText(channel.title);
-        updateFooter();
+        bannerTitle.setText(channel.title);
+        refreshProgramme();
+        showChannelBanner();
         errorPanel.setVisibility(View.GONE);
         Diagnostics.log(this, "player_switch", "live=true");
         prepare();
@@ -507,7 +637,7 @@ public final class PlayerActivity extends Activity {
         heading.setGravity(Gravity.CENTER_VERTICAL);
         top.addView(heading, new LinearLayout.LayoutParams(0, dp(this, 44), 1));
         channelOverlay.addView(top, MATCH, WRAP);
-        browser = new LiveBrowser(this, group -> {
+        browser = new LiveBrowser(this, channelLogos, group -> {
             browserGroup = group;
             renderChannels(false);
         }, channel -> switchChannel(channel, false), channel -> switchChannel(channel, false),
@@ -516,6 +646,7 @@ public final class PlayerActivity extends Activity {
         browser.setPanelTransparency(store.playbackTransparency());
         channelOverlay.addView(browser.view(), new LinearLayout.LayoutParams(MATCH, 0, 1));
         root.addView(channelOverlay, MATCH, MATCH);
+        updateOverlay();
         renderChannels(true);
         Diagnostics.log(this, "player_browser", "opened=true");
     }
@@ -544,6 +675,7 @@ public final class PlayerActivity extends Activity {
         root.removeView(channelOverlay);
         channelOverlay = null;
         browser = null;
+        updateOverlay();
         layout.setDescendantFocusability(ViewGroup.FOCUS_BEFORE_DESCENDANTS);
         layout.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_AUTO);
         surface.requestFocus();
@@ -551,6 +683,7 @@ public final class PlayerActivity extends Activity {
 
     @Override protected void onDestroy() {
         catalogWorker.shutdownNow();
+        if (channelLogos != null) channelLogos.close();
         super.onDestroy();
     }
 

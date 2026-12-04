@@ -51,6 +51,20 @@ final class Guide {
     }
 
     final Map<String, List<Programme>> schedules = new HashMap<>();
+    final Map<String, ChannelInfo> channelInfo = new HashMap<>();
+
+    static final class ChannelInfo {
+        final String logo, description;
+
+        ChannelInfo(String logo, String description) {
+            this.logo = logo;
+            this.description = description;
+        }
+
+        ChannelInfo fill(ChannelInfo fallback) {
+            return new ChannelInfo(logo.isEmpty() ? fallback.logo : logo, description.isEmpty() ? fallback.description : description);
+        }
+    }
 
     private final Map<String, Airing.Info> titleIds = new HashMap<>();
     private final Set<String> ambiguousTitles = new HashSet<>();
@@ -102,6 +116,16 @@ final class Guide {
 
     static String key(Playlist.Entry channel) {
         return channel.guideKey;
+    }
+
+    String logo(Playlist.Entry channel) {
+        ChannelInfo info = channelInfo.get(key(channel));
+        return info == null ? "" : info.logo;
+    }
+
+    String description(Playlist.Entry channel) {
+        ChannelInfo info = channelInfo.get(key(channel));
+        return info == null || info.description.isEmpty() ? channel.description : info.description;
     }
 
     List<Programme> schedule(Playlist.Entry channel) {
@@ -156,6 +180,7 @@ final class Guide {
     }
 
     void fillGaps(Guide fallback, long now) {
+        fallback.channelInfo.forEach((key, value) -> channelInfo.merge(key, value, ChannelInfo::fill));
         for (Map.Entry<String, List<Programme>> entry : fallback.schedules.entrySet()) {
             List<Programme> existing = schedules.computeIfAbsent(entry.getKey(), unused -> new ArrayList<>());
             List<Programme> missing = new ArrayList<>();
@@ -219,6 +244,7 @@ final class Guide {
         Set<String> selected = new HashSet<>(wantedIds);
         Map<String, String> aliases = new HashMap<>(), exactAliases = new HashMap<>();
         Map<String, List<Programme>> data = new HashMap<>();
+        Map<String, ChannelInfo> metadata = new HashMap<>();
         XmlPullParser parser = Xml.newPullParser();
         if (parser.getFeature(XmlPullParser.FEATURE_PROCESS_DOCDECL)) {
             parser.setFeature(XmlPullParser.FEATURE_PROCESS_DOCDECL, false);
@@ -233,15 +259,23 @@ final class Guide {
             if (event != XmlPullParser.START_TAG || parser.getDepth() != 2) continue;
             if (parser.getName().equals("channel")) {
                 String id = attribute(parser, "id");
+                String icon = "", description = "";
                 int depth = parser.getDepth();
                 while ((event = parser.next()) != XmlPullParser.END_DOCUMENT) {
                     if (event == XmlPullParser.END_TAG && parser.getDepth() == depth) break;
-                    if (event != XmlPullParser.START_TAG || parser.getDepth() != depth + 1
-                            || !parser.getName().equals("display-name")) continue;
-                    String name = parser.nextText();
-                    if (id.isEmpty()) continue;
-                    addAlias(wantedExactNames, exactAliases, selected, Playlist.searchKey(name), id);
-                    addAlias(wantedNames, aliases, selected, normalizeName(name), id);
+                    if (event != XmlPullParser.START_TAG || parser.getDepth() != depth + 1 || id.isEmpty()) continue;
+                    if (parser.getName().equals("display-name")) {
+                        String name = parser.nextText();
+                        addAlias(wantedExactNames, exactAliases, selected, Playlist.searchKey(name), id);
+                        addAlias(wantedNames, aliases, selected, normalizeName(name), id);
+                    } else if (parser.getName().equals("icon") && icon.isEmpty()) {
+                        icon = Playlist.resolve(base, parser.getAttributeValue(null, "src"));
+                    } else if (description.isEmpty() && (parser.getName().equals("desc") || parser.getName().equals("description"))) {
+                        description = channelDescription(parser);
+                    }
+                }
+                if (selected.contains(id) && (!icon.isEmpty() || !description.isEmpty())) {
+                    metadata.merge(id, new ChannelInfo(icon, description), ChannelInfo::fill);
                 }
             } else if (parser.getName().equals("programme")) {
                 String id = attribute(parser, "channel");
@@ -265,15 +299,35 @@ final class Guide {
         data.values().removeIf(List::isEmpty);
         Guide guide = new Guide();
         for (Playlist.Entry channel : channels) {
-            String id = Playlist.searchKey(channel.id);
-            List<Programme> match = trustedId(id, trustNumericIds) ? data.get(id) : null;
-            if (match == null) match = data.get(exactAliases.get(Playlist.searchKey(channel.tvName)));
-            if (match == null) match = data.get(exactAliases.get(Playlist.searchKey(channel.title)));
-            if (match == null) match = data.get(aliases.get(normalizeName(channel.tvName)));
-            if (match == null) match = data.get(aliases.get(normalizeName(channel.title)));
+            List<Programme> match = matchChannel(data, channel, trustNumericIds, exactAliases, aliases);
             if (match != null) guide.schedules.put(key(channel), new ArrayList<>(match));
+            ChannelInfo info = matchChannel(metadata, channel, trustNumericIds, exactAliases, aliases);
+            if (info != null) guide.channelInfo.put(key(channel), info);
         }
         return guide;
+    }
+
+    private static String channelDescription(XmlPullParser parser) throws IOException, XmlPullParserException {
+        StringBuilder text = new StringBuilder();
+        int depth = parser.getDepth();
+        for (int event = parser.next(); event != XmlPullParser.END_DOCUMENT; event = parser.next()) {
+            if (event == XmlPullParser.END_TAG && parser.getDepth() == depth) break;
+            if (event == XmlPullParser.TEXT && text.length() < 850) {
+                text.append(clipped(parser.getText(), 850 - text.length()));
+            }
+        }
+        return text.toString().trim();
+    }
+
+    private static <T> T matchChannel(Map<String, T> data, Playlist.Entry channel, boolean trustNumericIds,
+                                      Map<String, String> exactAliases, Map<String, String> aliases) {
+        String id = Playlist.searchKey(channel.id);
+        T match = trustedId(id, trustNumericIds) ? data.get(id) : null;
+        if (match == null) match = data.get(exactAliases.get(Playlist.searchKey(channel.tvName)));
+        if (match == null) match = data.get(exactAliases.get(Playlist.searchKey(channel.title)));
+        if (match == null) match = data.get(aliases.get(normalizeName(channel.tvName)));
+        if (match == null) match = data.get(aliases.get(normalizeName(channel.title)));
+        return match;
     }
 
     private static boolean trustedId(String id, boolean trustNumericIds) {

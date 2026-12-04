@@ -28,7 +28,10 @@ import java.util.concurrent.Executors;
 
 final class Posters {
     private static final int IMAGE_LIMIT = 6 * 1024 * 1024;
-    private static final long DISK_LIMIT = 36L * 1024 * 1024;
+    private static final Object DISK_LOCK = new Object();
+    private final boolean logos;
+    private final long diskLimit;
+    private final int fileLimit, imageSize;
     private final ExecutorService worker = Executors.newFixedThreadPool(5);
     private final Handler main = new Handler(Looper.getMainLooper());
     private final File cache;
@@ -40,27 +43,44 @@ final class Posters {
 
     private static final class Target {
         final WeakReference<ImageView> view;
-        final Runnable unavailable;
+        final Runnable unavailable, ready;
 
-        Target(ImageView view, Runnable unavailable) {
+        Target(ImageView view, Runnable unavailable, Runnable ready) {
             this.view = new WeakReference<>(view);
             this.unavailable = unavailable;
+            this.ready = ready;
         }
     }
 
-    Posters(Context context) { cache = new File(context.getCacheDir(), "covers"); }
+    Posters(Context context) { this(context, false); }
+
+    static Posters channelLogos(Context context) { return new Posters(context, true); }
+
+    private Posters(Context context, boolean logos) {
+        this.logos = logos;
+        cache = new File(context.getCacheDir(), logos ? "channel-logos" : "covers");
+        diskLimit = (logos ? 48L : 36L) * 1024 * 1024;
+        fileLimit = logos ? 4096 : 640;
+        imageSize = logos ? 160 : 640;
+    }
 
     void load(String url, ImageView view) { load(url, view, null); }
 
-    void load(String url, ImageView view, Runnable unavailable) {
+    void load(String url, ImageView view, Runnable unavailable) { load(url, view, unavailable, null); }
+
+    void load(String url, ImageView view, Runnable unavailable, Runnable ready) {
         if (!url.equals(view.getTag())) {
             view.setTag(url);
             view.setImageDrawable(null);
-        } else if (view.getDrawable() != null) return;
+        } else if (view.getDrawable() != null) {
+            if (ready != null) ready.run();
+            return;
+        }
         if (url.isEmpty()) return;
         Bitmap previous = images.get(url);
         if (previous != null) {
             display(view, previous);
+            if (ready != null) ready.run();
             return;
         }
         Long retryAt = failed.get(url);
@@ -73,11 +93,11 @@ final class Posters {
         List<Target> waiting = pending.get(url);
         if (waiting != null) {
             for (Target target : waiting) if (target.view.get() == view) return;
-            waiting.add(new Target(view, unavailable));
+            waiting.add(new Target(view, unavailable, ready));
             return;
         }
         waiting = new ArrayList<>();
-        waiting.add(new Target(view, unavailable));
+        waiting.add(new Target(view, unavailable, ready));
         pending.put(url, waiting);
         worker.execute(() -> {
             Bitmap image = loadImage(url);
@@ -89,8 +109,10 @@ final class Posters {
                 for (Target target : targets) {
                     ImageView picture = target.view.get();
                     if (picture == null || !url.equals(picture.getTag())) continue;
-                    if (image != null) display(picture, image);
-                    else if (target.unavailable != null) target.unavailable.run();
+                    if (image != null) {
+                        display(picture, image);
+                        if (target.ready != null) target.ready.run();
+                    } else if (target.unavailable != null) target.unavailable.run();
                 }
             });
         });
@@ -115,33 +137,47 @@ final class Posters {
         try (Network.Response response = Network.open(url, IMAGE_LIMIT, 3500, "image/*")) {
             byte[] data = read(response.input);
             Bitmap image = decode(data);
-            if (image != null) save(destination, data);
+            if (image != null) save(destination, data, image);
             return image;
         } catch (IOException ignored) {
             return null;
         }
     }
 
-    private synchronized void save(File destination, byte[] data) {
-        cache.mkdirs();
-        AtomicFile file = new AtomicFile(destination);
-        FileOutputStream output = null;
-        try {
-            output = file.startWrite();
-            output.write(data);
-            file.finishWrite(output);
-        } catch (IOException ignored) {
-            if (output != null) file.failWrite(output);
+    private void save(File destination, byte[] data, Bitmap image) {
+        synchronized (DISK_LOCK) {
+            cache.mkdirs();
+            AtomicFile file = new AtomicFile(destination);
+            FileOutputStream output = null;
+            try {
+                output = file.startWrite();
+                // Store small, decoded logos so source images never crowd out the channel catalogue.
+                if (logos) {
+                    if (!image.compress(Bitmap.CompressFormat.PNG, 100, output)) throw new IOException("Logo encoding failed");
+                } else output.write(data);
+                file.finishWrite(output);
+            } catch (IOException ignored) {
+                if (output != null) file.failWrite(output);
+            }
+            prune();
         }
+    }
+
+    private void prune() {
         File[] entries = cache.listFiles((folder, name) -> name.endsWith(".img"));
         if (entries == null) return;
         long used = 0;
         for (File entry : entries) used += entry.length();
-        if (used <= DISK_LIMIT && entries.length <= 640) return;
+        if (used <= diskLimit && entries.length <= fileLimit) return;
         Arrays.sort(entries, Comparator.comparingLong(File::lastModified));
-        for (int i = 0; i < entries.length && (used > DISK_LIMIT || entries.length - i > 512); i++) {
-            long length = entries[i].length();
-            if (entries[i].delete()) used -= length;
+        int remaining = entries.length;
+        for (File entry : entries) {
+            if (used <= diskLimit && remaining <= fileLimit * 4 / 5) break;
+            long length = entry.length();
+            if (entry.delete()) {
+                used -= length;
+                remaining--;
+            }
         }
     }
 
@@ -155,13 +191,13 @@ final class Posters {
         return bytes.toByteArray();
     }
 
-    private static Bitmap decode(byte[] data) {
+    private Bitmap decode(byte[] data) {
         BitmapFactory.Options options = new BitmapFactory.Options();
         options.inJustDecodeBounds = true;
         BitmapFactory.decodeByteArray(data, 0, data.length, options);
         if (options.outWidth < 1 || options.outHeight < 1) return null;
         options.inSampleSize = 1;
-        while (options.outWidth / options.inSampleSize > 640 || options.outHeight / options.inSampleSize > 640) {
+        while (options.outWidth / options.inSampleSize > imageSize || options.outHeight / options.inSampleSize > imageSize) {
             options.inSampleSize *= 2;
         }
         options.inJustDecodeBounds = false;

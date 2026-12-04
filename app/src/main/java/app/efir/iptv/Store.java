@@ -27,7 +27,7 @@ import java.util.UUID;
 import java.util.function.BooleanSupplier;
 
 final class Store {
-    private static final int GUIDE_CACHE_VERSION = 5;
+    private static final int GUIDE_CACHE_VERSION = 6;
     private static final long PLAYLIST_LIMIT = 40L * 1024 * 1024;
     private static final long GUIDE_LIMIT = 256L * 1024 * 1024;
     private static final long EPG_ONE_LIMIT = 512L * 1024 * 1024;
@@ -279,6 +279,15 @@ final class Store {
                 }
                 guide.schedules.put(key, schedule);
             }
+            JSONObject channels = stored.optJSONObject("channels");
+            if (channels != null) {
+                for (java.util.Iterator<String> keys = channels.keys(); keys.hasNext();) {
+                    String key = keys.next();
+                    JSONArray info = channels.optJSONArray(key);
+                    if (info != null) guide.channelInfo.put(key,
+                            new Guide.ChannelInfo(Playlist.resolve("", info.optString(0)), info.optString(1)));
+                }
+            }
             return new SavedGuide(guide, stored.optInt("version") == GUIDE_CACHE_VERSION ? stored.getLong("checked") : 0);
         } catch (IOException | JSONException | IllegalArgumentException ignored) {
             return new SavedGuide(new Guide(), 0);
@@ -317,7 +326,13 @@ final class Store {
                 }
                 programmes.put(entry.getKey(), rows);
             }
-            JSONObject saved = new JSONObject().put("version", GUIDE_CACHE_VERSION).put("checked", checkedAt).put("programmes", programmes);
+            JSONObject channels = new JSONObject();
+            for (Map.Entry<String, Guide.ChannelInfo> entry : guide.channelInfo.entrySet()) {
+                Guide.ChannelInfo info = entry.getValue();
+                channels.put(entry.getKey(), new JSONArray().put(info.logo).put(info.description));
+            }
+            JSONObject saved = new JSONObject().put("version", GUIDE_CACHE_VERSION).put("checked", checkedAt)
+                    .put("programmes", programmes).put("channels", channels);
             stream = file.startWrite();
             stream.write(saved.toString().getBytes(StandardCharsets.UTF_8));
             file.finishWrite(stream);
@@ -347,6 +362,7 @@ final class Store {
             Guide loaded = downloadGuide(address, channels, now, true, cancelled);
             if (loaded == null) continue;
             guide.fillGaps(loaded, now);
+            if (loaded.schedules.isEmpty()) continue;
             if (hasHost(address, "iptvx.one")) hasIptvx = true;
             Uri uri = Uri.parse(address);
             String path = uri.getPath();
@@ -424,7 +440,7 @@ final class Store {
             boolean stopped = cancelled.getAsBoolean();
             Diagnostics.log(context, "guide_source", "source=" + source + " schedules=" + loaded.schedules.size()
                     + " cancelled=" + stopped + Diagnostics.elapsed(started));
-            return loaded.schedules.isEmpty() || stopped ? null : loaded;
+            return stopped || loaded.schedules.isEmpty() && loaded.channelInfo.isEmpty() ? null : loaded;
         } catch (IOException | org.xmlpull.v1.XmlPullParserException error) {
             Diagnostics.log(context, "guide_source_error", "source=" + source + " error=" + error.getClass().getSimpleName()
                     + Diagnostics.elapsed(started));

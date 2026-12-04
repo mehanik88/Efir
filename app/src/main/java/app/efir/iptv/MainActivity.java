@@ -85,7 +85,7 @@ public final class MainActivity extends Activity {
     private final ExecutorService catalogWorker = Executors.newSingleThreadExecutor();
     private final ExecutorService guideWorker = Executors.newSingleThreadExecutor();
     private final Handler handler = new Handler(Looper.getMainLooper());
-    private Posters posters;
+    private Posters posters, channelLogos;
     private final Runnable metadataRefresh = this::refreshMetadata;
     private boolean metadataRefreshQueued;
     private Airing.Entry openBroadcast;
@@ -164,6 +164,7 @@ public final class MainActivity extends Activity {
         ratingSource = store.airingRatingSource() == Airing.Sort.KINOPOISK.ordinal() ? Airing.Sort.KINOPOISK : Airing.Sort.IMDB;
         guideRefresh = store.guideRefresh();
         posters = new Posters(this);
+        channelLogos = Posters.channelLogos(this);
         filmCatalog = new FilmCatalog(this, () -> {
             if (visible && refreshGuideProgramme != null) refreshGuideProgramme.run();
             if (tab == WATCH && !playlistMode) queueMetadataRefresh();
@@ -210,7 +211,7 @@ public final class MainActivity extends Activity {
             }
         });
         page.addView(guideList, new LinearLayout.LayoutParams(MATCH, 0, 1));
-        liveBrowser = new LiveBrowser(this, this::selectLiveGroup, channel -> {
+        liveBrowser = new LiveBrowser(this, channelLogos, this::selectLiveGroup, channel -> {
             liveChannel = LiveBrowser.channelKey(channel);
             render(true);
         }, this::play, this::showGuideProgramme, () -> startGuide(true));
@@ -347,6 +348,7 @@ public final class MainActivity extends Activity {
         catalogWorker.shutdownNow();
         guideWorker.shutdownNow();
         posters.close();
+        channelLogos.close();
         filmCatalog.close();
         super.onDestroy();
     }
@@ -797,7 +799,7 @@ public final class MainActivity extends Activity {
                 case UNAVAILABLE: retry++; break;
                 default: break;
             }
-            guideItems.add(new GuideItem(entry.channel, entry.programme, entry, ratingSource, state, now));
+            guideItems.add(new GuideItem(entry.channel, entry.programme, entry, ratingSource, state, now, guide.logo(entry.channel)));
         }
         long next = retry == 0 ? 0 : filmCatalog.nextRatingAttempt(now);
         if (now >= nextProgressLog) {
@@ -821,22 +823,24 @@ public final class MainActivity extends Activity {
     }
 
     private static final class GuideItem {
-        static final GuideItem HEADER = new GuideItem(null, null, null, null, RatingState.MISSING, 0);
+        static final GuideItem HEADER = new GuideItem(null, null, null, null, RatingState.MISSING, 0, "");
         final Playlist.Entry channel;
         final Guide.Programme programme;
         final Airing.Entry broadcast;
         final Airing.Sort source;
         final RatingState ratingState;
         final long now;
+        final String channelLogo;
 
         GuideItem(Playlist.Entry channel, Guide.Programme programme, Airing.Entry broadcast,
-                  Airing.Sort source, RatingState ratingState, long now) {
+                  Airing.Sort source, RatingState ratingState, long now, String channelLogo) {
             this.channel = channel;
             this.programme = programme;
             this.broadcast = broadcast;
             this.source = source;
             this.ratingState = ratingState;
             this.now = now;
+            this.channelLogo = channelLogo;
         }
     }
 
@@ -849,7 +853,7 @@ public final class MainActivity extends Activity {
         }
 
         @Override public boolean areContentsTheSame(GuideItem previous, GuideItem next) {
-            if (previous.programme != next.programme) return false;
+            if (previous.programme != next.programme || !previous.channelLogo.equals(next.channelLogo)) return false;
             if (next.programme != null && previous.now / DISPLAY_REFRESH != next.now / DISPLAY_REFRESH) return false;
             if (next.broadcast == null) return true;
             if (previous.source != next.source || previous.ratingState != next.ratingState) return false;
@@ -906,6 +910,7 @@ public final class MainActivity extends Activity {
         private final CardCover cover = new CardCover();
         private final TextView kind, title, channel, time, ratings, description;
         private final View play;
+        private final ChannelLogo logo;
         private Airing.Entry entry;
 
         BroadcastCard(LinearLayout card) {
@@ -923,8 +928,14 @@ public final class MainActivity extends Activity {
             title = limited("", 16, WHITE, 700, 2);
             body.addView(title, MATCH, WRAP);
             gap(body, 5);
+            LinearLayout station = row(MainActivity.this);
+            station.setGravity(Gravity.CENTER_VERTICAL);
+            logo = new ChannelLogo(MainActivity.this, channelLogos, 10);
+            station.addView(logo, dp(MainActivity.this, 26), dp(MainActivity.this, 26));
+            gap(station, 7);
             channel = limited("", 12, SECONDARY, 500, 2);
-            body.addView(channel, MATCH, WRAP);
+            station.addView(channel, new LinearLayout.LayoutParams(0, WRAP, 1));
+            body.addView(station, MATCH, WRAP);
             gap(body, 5);
             time = limited("", 11, MUTED, 500, 2);
             body.addView(time, MATCH, WRAP);
@@ -961,6 +972,7 @@ public final class MainActivity extends Activity {
             kind.setText(info.kind == Airing.Kind.SERIES ? "СЕРИАЛ" : "ФИЛЬМ");
             title.setText(info.name);
             channel.setText(getString(R.string.channel_and_time, entry.channel.title, programmeTime(entry.programme)));
+            logo.bind(entry.channel.title, item.channelLogo, entry.channel.logo);
             time.setText(airTime(entry.programme, item.now));
             boolean rated = item.source.score(info) > 0;
             ratings.setText(cardRatings(entry, item.source, item.ratingState));
@@ -1022,8 +1034,8 @@ public final class MainActivity extends Activity {
         String kind = info.kind == Airing.Kind.SERIES ? "Сериал" : "Фильм";
         labels.addView(text(this, info.year > 0 ? kind + " · " + info.year : kind, 15, WHITE, 700), MATCH, WRAP);
         gap(labels, 7);
-        labels.addView(text(this, entry.channel.title + " · " + format(CLOCK, entry.programme.start) + "–"
-                + format(CLOCK, entry.programme.end), 14, SECONDARY, 500), MATCH, WRAP);
+        labels.addView(ChannelLogo.heading(this, channelLogos, entry.channel.title, guide.logo(entry.channel), entry.channel.logo), MATCH, WRAP);
+        labels.addView(text(this, programmeTime(entry.programme), 14, SECONDARY, 500), MATCH, WRAP);
         gap(labels, 7);
         labels.addView(text(this, airTime(entry.programme, System.currentTimeMillis()), 13, MUTED, 500), MATCH, WRAP);
         heading.addView(labels, new LinearLayout.LayoutParams(0, WRAP, 1));
@@ -1414,7 +1426,7 @@ public final class MainActivity extends Activity {
         for (Playlist.Entry channel : matches) {
             Guide.Programme programme = guide.current(channel, now);
             if (programme != null) covered++;
-            guideItems.add(new GuideItem(channel, programme, null, null, RatingState.MISSING, now));
+            guideItems.add(new GuideItem(channel, programme, null, null, RatingState.MISSING, now, guide.logo(channel)));
         }
         liveStatus(matches.size(), covered);
         gap(content, 14);
@@ -1448,8 +1460,8 @@ public final class MainActivity extends Activity {
 
     private final class ChannelCard extends RecyclerView.ViewHolder {
         private final LinearLayout button, programmeTime;
-        private final TextView initials, name, programme, clock;
-        private final ImageView logo;
+        private final TextView name, programme, clock;
+        private final ChannelLogo logo;
         private final View schedule;
         private final ClipDrawable fill;
         private Playlist.Entry channel;
@@ -1459,14 +1471,8 @@ public final class MainActivity extends Activity {
             button = row(MainActivity.this);
             padding(button, 10, 12, 2, 12);
             click(button, Color.TRANSPARENT, 15, 0, () -> play(channel));
-            FrameLayout artwork = new FrameLayout(MainActivity.this);
-            artwork.setBackground(background(MainActivity.this, 0xff293a4c, 11, 0));
-            initials = text(MainActivity.this, "", 15, MINT, 700);
-            initials.setGravity(Gravity.CENTER);
-            artwork.addView(initials, MATCH, MATCH);
-            logo = picture("", ImageView.ScaleType.FIT_CENTER);
-            artwork.addView(logo, MATCH, MATCH);
-            button.addView(artwork, dp(MainActivity.this, 44), dp(MainActivity.this, 44));
+            logo = new ChannelLogo(MainActivity.this, channelLogos, 15);
+            button.addView(logo, dp(MainActivity.this, 44), dp(MainActivity.this, 44));
             gap(button, 11);
             LinearLayout details = column(MainActivity.this);
             name = limited("", 15, WHITE, 700, 1);
@@ -1499,7 +1505,6 @@ public final class MainActivity extends Activity {
             button.setTag("channel-" + Guide.key(channel));
             button.setContentDescription(channel.title + (current == null ? "" : ", " + current.title) + ". Смотреть канал");
             schedule.setContentDescription("Программа передач. " + channel.title);
-            initials.setText(initials(channel.title));
             name.setText(channel.title);
             programme.setText(current == null ? "Нет данных о передаче" : current.title);
             programmeTime.setVisibility(current == null ? View.GONE : View.VISIBLE);
@@ -1507,7 +1512,7 @@ public final class MainActivity extends Activity {
                 clock.setText(programmeTime(current));
                 fill.setLevel(Math.round(10_000f * (item.now - current.start) / (current.end - current.start)));
             }
-            posters.load(channel.logo, logo);
+            logo.bind(channel.title, item.channelLogo, channel.logo);
         }
     }
 
@@ -1523,7 +1528,9 @@ public final class MainActivity extends Activity {
             rows.add(heading + "–" + format(CLOCK, item.end) + "\n" + item.title
                     + (description.isEmpty() ? "" : "\n" + description));
         }
-        AlertDialog.Builder builder = new AlertDialog.Builder(this).setTitle(channel.title)
+        LinearLayout channelHeading = ChannelLogo.heading(this, channelLogos, channel.title, guide.logo(channel), channel.logo);
+        padding(channelHeading, 22, 12, 22, 6);
+        AlertDialog.Builder builder = new AlertDialog.Builder(this).setCustomTitle(channelHeading)
                 .setPositiveButton("Смотреть канал", (dialog, button) -> play(channel)).setNegativeButton("Закрыть", null);
         if (rows.isEmpty()) builder.setMessage(guideWorking ? "Ищем программу передач…" : "Для этого канала расписание пока не найдено.");
         else builder.setItems(rows.toArray(new String[0]), (dialog, which) -> showGuideProgramme(channel, upcoming.get(which)));
@@ -1534,7 +1541,7 @@ public final class MainActivity extends Activity {
         ScrollView scrollDescription = new ScrollView(this);
         LinearLayout details = column(this);
         padding(details, 22, 6, 22, 12);
-        details.addView(text(this, channel.title, 15, WHITE, 700), MATCH, WRAP);
+        details.addView(ChannelLogo.heading(this, channelLogos, channel.title, guide.logo(channel), channel.logo), MATCH, WRAP);
         gap(details, 7);
         details.addView(text(this, format(UPDATED, programme.start) + "–" + format(CLOCK, programme.end),
                 13, MINT, 500), MATCH, WRAP);
@@ -1890,8 +1897,7 @@ public final class MainActivity extends Activity {
         hideKeyboard();
         Intent player = PlayerActivity.intent(this, entry);
         if (entry.kind == Playlist.Kind.LIVE) {
-            Guide.Programme current = guide.current(entry, System.currentTimeMillis());
-            if (current != null) player.putExtra("description", current.title);
+            PlayerActivity.putChannelInfo(player, entry, guide);
             if (catalog != null) player.putExtra("source_id", catalog.source.id);
         }
         startActivity(player);
@@ -1963,13 +1969,6 @@ public final class MainActivity extends Activity {
         picture.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
         posters.load(url, picture);
         return picture;
-    }
-
-    private static String initials(String title) {
-        String[] words = title.trim().split("\\s+", 3);
-        String first = words[0].isEmpty() ? "•" : new String(Character.toChars(words[0].codePointAt(0)));
-        String second = words.length < 2 ? "" : new String(Character.toChars(words[1].codePointAt(0)));
-        return (first + second).toUpperCase(RU);
     }
 
     private static String counted(int amount, String one, String few, String many) {

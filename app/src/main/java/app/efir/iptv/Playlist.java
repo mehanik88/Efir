@@ -46,6 +46,7 @@ final class Playlist {
         final String tvName;
         final String group;
         final String logo;
+        final String description;
         final String url;
         final String userAgent;
         final String referer;
@@ -65,6 +66,8 @@ final class Playlist {
             this.tvName = attributes.getOrDefault("tvg-name", "");
             this.group = group;
             this.logo = logo;
+            String summary = attributes.getOrDefault("tvg-description", attributes.getOrDefault("description", ""));
+            this.description = summary.length() <= 850 ? summary : summary.substring(0, 850);
             this.url = url;
             this.userAgent = userAgent;
             this.referer = referer;
