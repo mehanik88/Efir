@@ -1,8 +1,6 @@
 package app.efir.iptv;
 
-import java.util.ArrayList;
 import java.util.Comparator;
-import java.util.List;
 import java.util.Locale;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -124,17 +122,6 @@ final class Airing {
         Entry withInfo(Info updated) { return new Entry(channel, programme, updated, original); }
 
         String rowKey() { return Guide.key(channel) + "\n" + programme.start; }
-    }
-
-    static List<Entry> current(Guide guide, List<Playlist.Entry> channels, long now) {
-        List<Entry> result = new ArrayList<>();
-        for (Playlist.Entry channel : channels) {
-            Guide.Programme programme = guide.current(channel, now);
-            if (programme == null) continue;
-            Info info = guide.metadata(channel, programme);
-            if (info.kind != Kind.OTHER) result.add(new Entry(channel, programme, info));
-        }
-        return result;
     }
 
     static Info describe(Playlist.Entry channel, Guide.Programme programme) {

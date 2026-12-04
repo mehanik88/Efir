@@ -116,6 +116,29 @@ final class Guide {
         return null;
     }
 
+    static final class AiringSnapshot {
+        final List<Airing.Entry> entries = new ArrayList<>();
+        long nextChange = Long.MAX_VALUE;
+    }
+
+    AiringSnapshot airing(List<Playlist.Entry> channels, long now) {
+        AiringSnapshot result = new AiringSnapshot();
+        for (Playlist.Entry channel : channels) {
+            for (Programme programme : schedule(channel)) {
+                if (programme.end <= now) continue;
+                if (programme.start > now) {
+                    result.nextChange = Math.min(result.nextChange, programme.start);
+                    break;
+                }
+                result.nextChange = Math.min(result.nextChange, programme.end);
+                Airing.Info info = metadata(channel, programme);
+                if (info.kind != Airing.Kind.OTHER) result.entries.add(new Airing.Entry(channel, programme, info));
+                break;
+            }
+        }
+        return result;
+    }
+
     boolean covers(List<Playlist.Entry> channels, long now) {
         for (Playlist.Entry channel : channels) if (current(channel, now) == null) return false;
         return true;

@@ -11,6 +11,15 @@ import java.util.zip.GZIPInputStream;
 final class Network {
     static final String AGENT = "EfirIPTV/1.2 (Android application)";
 
+    static final class HttpError extends IOException {
+        final int status;
+
+        HttpError(int status) {
+            super("Источник вернул HTTP " + status + ".");
+            this.status = status;
+        }
+    }
+
     static final class Response implements AutoCloseable {
         private final HttpURLConnection connection;
         final InputStream input;
@@ -44,7 +53,7 @@ final class Network {
                     address = next;
                     continue;
                 }
-                if (status < 200 || status >= 300) throw new IOException("Источник вернул HTTP " + status + ".");
+                if (status < 200 || status >= 300) throw new HttpError(status);
                 InputStream stream = decoded(connection.getInputStream(), limit);
                 success = true;
                 return new Response(connection, stream);

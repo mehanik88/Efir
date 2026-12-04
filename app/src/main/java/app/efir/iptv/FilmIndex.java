@@ -125,7 +125,17 @@ final class FilmIndex {
         return info.withIds(imdb, kp > 0 ? Long.toString(kp) : info.kpId);
     }
 
-    Map<String, Double> ratings(Set<String> ids) {
+    static final class RatingBatch {
+        final Map<String, Double> scores;
+        final boolean fresh;
+
+        RatingBatch(Map<String, Double> scores, boolean fresh) {
+            this.scores = scores;
+            this.fresh = fresh;
+        }
+    }
+
+    RatingBatch ratings(Set<String> ids) {
         synchronized (RATINGS_LOCK) {
             if (!ensureRatings()) return null;
             long started = System.nanoTime();
@@ -147,7 +157,7 @@ final class FilmIndex {
                 return null;
             }
             Diagnostics.log(context, "imdb_index_lookup", "requested=" + ids.size() + " matched=" + result.size() + Diagnostics.elapsed(started));
-            return result;
+            return new RatingBatch(result, System.currentTimeMillis() - scores.lastModified() < DAY);
         }
     }
 

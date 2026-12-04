@@ -99,6 +99,13 @@ public final class MainActivity extends Activity {
         }
     };
 
+    private final Runnable airingTicker = new Runnable() {
+        @Override public void run() {
+            if (updateAiring() && tab == WATCH && !playlistMode) queueMetadataRefresh();
+            handler.postDelayed(this, DISPLAY_REFRESH);
+        }
+    };
+
     private Store store;
     private FilmCatalog filmCatalog;
     private Store.Catalog catalog;
@@ -113,7 +120,7 @@ public final class MainActivity extends Activity {
     private Store.GuideRefresh guideRefresh;
     private Guide airingGuide;
     private Playlist airingPlaylist;
-    private long airingPeriod = -1;
+    private long nextAiringRefresh;
     private List<Airing.Entry> airingEntries = new ArrayList<>();
     private LiveBrowser liveBrowser;
     private Playlist groupedPlaylist;
@@ -231,6 +238,7 @@ public final class MainActivity extends Activity {
         renderNav();
         savedSource = store.source();
         if (savedSource != null) restoreCatalog(savedSource);
+        handler.postDelayed(airingTicker, DISPLAY_REFRESH);
         render(false);
         if (television && !searching) nav.post(() -> {
             View active = nav.findViewWithTag("tab-" + tab);
@@ -300,6 +308,7 @@ public final class MainActivity extends Activity {
     @Override protected void onResume() {
         super.onResume();
         visible = true;
+        updateAiring();
         if (catalog != null) {
             autoRefresh();
             if (guideRefreshDue()) startGuide(true);
@@ -379,6 +388,7 @@ public final class MainActivity extends Activity {
                         guide = new Guide();
                         guideCheckedAt = 0;
                     }
+                    updateAiring();
                     render(refresh || restore);
                     if ((!restore && !same) || (visible && guideRefreshDue())) startGuide(true);
                     if (restore && visible) autoRefresh();
@@ -432,7 +442,10 @@ public final class MainActivity extends Activity {
 
     private void startGuide(boolean keepCached) {
         int generation = ++guideGeneration;
-        if (!keepCached) guide = new Guide();
+        if (!keepCached) {
+            guide = new Guide();
+            updateAiring();
+        }
         if (catalog == null || catalog.playlist.channels.isEmpty()) {
             guideWorking = false;
             return;
@@ -458,6 +471,7 @@ public final class MainActivity extends Activity {
             runOnUiThread(() -> {
                 if (isDestroyed() || generation != guideGeneration) return;
                 guide = result;
+                updateAiring();
                 guideCheckedAt = now;
                 guideWorking = false;
                 if (showingGuide()) queueMetadataRefresh();
@@ -705,15 +719,31 @@ public final class MainActivity extends Activity {
         }
     }
 
+    private boolean updateAiring() {
+        long now = System.currentTimeMillis();
+        Playlist playlist = catalog == null ? null : catalog.playlist;
+        if (guide == airingGuide && playlist == airingPlaylist && (playlist == null || now < nextAiringRefresh)) return false;
+        Guide.AiringSnapshot next = guide.airing(playlist == null ? java.util.Collections.emptyList() : playlist.channels, now);
+        boolean changed = !sameAiring(airingEntries, next.entries);
+        airingEntries = next.entries;
+        airingGuide = guide;
+        airingPlaylist = playlist;
+        nextAiringRefresh = next.nextChange;
+        if (changed) filmCatalog.setAiring(airingEntries);
+        return changed;
+    }
+
+    private static boolean sameAiring(List<Airing.Entry> previous, List<Airing.Entry> next) {
+        if (previous.size() != next.size()) return false;
+        for (int i = 0; i < next.size(); i++) {
+            Airing.Entry a = previous.get(i), b = next.get(i);
+            if (a.channel != b.channel || a.programme != b.programme || !a.info.lookupKey().equals(b.info.lookupKey())) return false;
+        }
+        return true;
+    }
+
     private void renderAiring(String term, boolean preservePosition) {
         long now = System.currentTimeMillis();
-        long period = now / DISPLAY_REFRESH;
-        if (guide != airingGuide || catalog.playlist != airingPlaylist || period != airingPeriod) {
-            airingEntries = Airing.current(guide, catalog.playlist.channels, now);
-            airingGuide = guide;
-            airingPlaylist = catalog.playlist;
-            airingPeriod = period;
-        }
         List<Airing.Entry> matches = new ArrayList<>();
         Airing.Entry details = null;
         for (Airing.Entry entry : airingEntries) {
@@ -755,7 +785,7 @@ public final class MainActivity extends Activity {
         last = Math.min(matches.size(), Math.max(first + 8, last));
         List<Airing.Entry> visibleEntries = new ArrayList<>(matches.subList(first, last));
         if (details != null && !visibleEntries.contains(details)) visibleEntries.add(0, details);
-        filmCatalog.request(visibleEntries, matches, ratingSource);
+        filmCatalog.requestArtwork(visibleEntries);
         int scored = 0, active = 0, queued = 0, retry = 0;
         for (Airing.Entry entry : matches) {
             RatingState state = filmCatalog.ratingState(entry, ratingSource, now);
@@ -1530,7 +1560,7 @@ public final class MainActivity extends Activity {
                 posters.load(info.poster, poster, canEnrich ? () -> filmCatalog.posterFailed(original, info.poster) : null);
             }
             if (canEnrich && (info.description.isEmpty() || info.poster.isEmpty())) {
-                filmCatalog.request(java.util.Collections.singletonList(entry.withInfo(info)), java.util.Collections.emptyList(), ratingSource);
+                filmCatalog.requestArtwork(java.util.Collections.singletonList(entry.withInfo(info)));
             }
         };
         refreshGuideProgramme.run();
@@ -1823,9 +1853,7 @@ public final class MainActivity extends Activity {
                     savedSource = null;
                     catalog = null;
                     guide = new Guide();
-                    airingGuide = null;
-                    airingPlaylist = null;
-                    airingEntries = new ArrayList<>();
+                    updateAiring();
                     guideCards.submitList(null);
                     movies.clear();
                     series.clear();
