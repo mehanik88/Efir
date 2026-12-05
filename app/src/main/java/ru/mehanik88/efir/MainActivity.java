@@ -1656,7 +1656,7 @@ public class MainActivity extends Activity {
     }
 
     private void renderSources() {
-        title("Источники", "Подписка и программа передач");
+        title("Источники", "Версия " + appVersion());
         panelTitle("Подписка M3U", "link");
         LinearLayout playlist = panel();
         if (savedSource == null) {
