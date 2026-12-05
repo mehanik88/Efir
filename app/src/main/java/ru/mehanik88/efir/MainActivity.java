@@ -85,7 +85,6 @@ public class MainActivity extends Activity {
     private static final String[] THEME_KEYS = {"day", "night", "system"};
     private static final String[] THEME_NAMES = {"Дневная", "Ночная", "Как в системе"};
     private final ExecutorService catalogWorker = Executors.newSingleThreadExecutor();
-    private final ExecutorService guideWorker = Executors.newSingleThreadExecutor();
     private final Handler handler = new Handler(Looper.getMainLooper());
     private Posters posters, channelLogos;
     private final Runnable metadataRefresh = this::refreshMetadata;
@@ -118,8 +117,7 @@ public class MainActivity extends Activity {
     private Guide guide = new Guide();
     private List<Show> movies = new ArrayList<>(), series = new ArrayList<>();
     private long guideCheckedAt;
-    private volatile int guideGeneration;
-    private boolean guideWorking, catalogWorking, searching, visible, playlistMode, compactNav, television, remoteLayout, inlineWatchControls;
+    private boolean guideWorking, catalogWorking, restoringPlaylist, searching, visible, playlistMode, compactNav, television, remoteLayout, inlineWatchControls;
     private int tab, watchFilter, limit = PAGE_SIZE, gridColumns = 1;
     private Airing.Sort timeOrder, ratingSource;
     private Store.GuideRefresh guideRefresh;
@@ -141,7 +139,7 @@ public class MainActivity extends Activity {
     private GuideCards guideCards;
     private List<GuideItem> guideItems;
     private EditText searchField;
-    private long lastAutomaticRefresh, nextProgressLog;
+    private long nextProgressLog;
 
     private static final class Show {
         final String title;
@@ -164,6 +162,13 @@ public class MainActivity extends Activity {
         if (tab == WATCH && !playlistMode) queueMetadataRefresh();
     };
 
+    private final Runnable onGuideChanged = () -> {
+        boolean changed = syncCatalog();
+        if (changed) updateAiring();
+        if (changed && visible) render(true);
+        if (visible && !playbackMenu() && guideRefreshDue()) startGuide(true);
+    };
+
     boolean playbackMenu() { return false; }
 
     @Override public void onCreate(Bundle state) {
@@ -171,13 +176,17 @@ public class MainActivity extends Activity {
         Ui.applyTheme(this, store.theme(), playbackMenu());
         super.onCreate(state);
         television = getPackageManager().hasSystemFeature(PackageManager.FEATURE_LEANBACK);
-        if (!playbackMenu()) Diagnostics.log(this, "app_start", "version=" + appVersion() + " android_api=" + Build.VERSION.SDK_INT);
+        if (!playbackMenu()) {
+            if (state == null) Diagnostics.beginSession();
+            Diagnostics.log(this, "app_start", "version=" + appVersion() + " android_api=" + Build.VERSION.SDK_INT);
+        }
         timeOrder = Airing.Sort.values()[Math.max(0, Math.min(2, store.airingTimeOrder()))];
         ratingSource = store.airingRatingSource() == Airing.Sort.KINOPOISK.ordinal() ? Airing.Sort.KINOPOISK : Airing.Sort.IMDB;
         guideRefresh = store.guideRefresh();
         posters = new Posters(this);
         channelLogos = Posters.channelLogos(this);
         filmCatalog = FilmCatalog.acquire(this, onMetadataChanged);
+        store.addGuideListener(onGuideChanged);
         savedSource = store.source();
         startupPlaybackPending = state == null && !playbackMenu() && savedSource != null;
         if (playbackMenu()) {
@@ -368,10 +377,9 @@ public class MainActivity extends Activity {
     }
 
     @Override protected void onDestroy() {
-        guideGeneration++;
+        store.removeGuideListener(onGuideChanged);
         handler.removeCallbacksAndMessages(null);
         catalogWorker.shutdownNow();
-        guideWorker.shutdownNow();
         posters.close();
         channelLogos.close();
         filmCatalog.release(onMetadataChanged);
@@ -394,8 +402,6 @@ public class MainActivity extends Activity {
         if (active != null && cached == null) return false;
         boolean changed = cached != catalog;
         if (changed) {
-            guideGeneration++;
-            guideWorking = false;
             catalog = cached;
             savedSource = active;
             sourceError = "";
@@ -405,13 +411,21 @@ public class MainActivity extends Activity {
                 series.clear();
             }
         }
-        Store.SavedGuide downloaded = store.cachedGuide(cached);
-        if (downloaded != null && (changed || !guideWorking) && guide != downloaded.guide) {
-            guide = downloaded.guide;
-            guideCheckedAt = downloaded.checkedAt;
+        return syncGuide(changed) || changed;
+    }
+
+    private boolean syncGuide(boolean sourceChanged) {
+        Store.SavedGuide saved = store.cachedGuide(catalog);
+        boolean working = catalog != null && !catalog.playlist.channels.isEmpty()
+                && (saved == null || store.guideUpdating(catalog));
+        boolean changed = working != guideWorking;
+        guideWorking = working;
+        if (saved != null && guide != saved.guide) {
+            guide = saved.guide;
+            guideCheckedAt = saved.checkedAt;
             return true;
         }
-        if (changed) {
+        if (sourceChanged && saved == null) {
             guide = new Guide();
             guideCheckedAt = 0;
         }
@@ -420,7 +434,19 @@ public class MainActivity extends Activity {
 
     private void restoreCatalog(Store.Source source) {
         catalogWorking = true;
+        restoringPlaylist = true;
         runCatalog(() -> store.readCatalog(source), true, false);
+    }
+
+    private void applyRestoredPlaylist(Store.Catalog loaded) {
+        if (isDestroyed() || isFinishing() || loaded != store.cachedCatalog(store.source())) return;
+        catalog = loaded;
+        savedSource = loaded.source;
+        indexTitles(loaded.playlist);
+        syncGuide(true);
+        playLastChannelOnStartup(loaded);
+        updateAiring();
+        render(true);
     }
 
     private interface LoadCatalog { Store.Catalog load() throws IOException; }
@@ -429,11 +455,12 @@ public class MainActivity extends Activity {
         catalogWorker.execute(() -> {
             try {
                 Store.Catalog loaded = operation.load();
-                if (restore) runOnUiThread(() -> playLastChannelOnStartup(loaded));
-                Store.SavedGuide cached = store.readGuide(loaded);
+                if (restore) runOnUiThread(() -> applyRestoredPlaylist(loaded));
+                store.readGuide(loaded);
                 runOnUiThread(() -> {
                     if (isDestroyed()) return;
                     catalogWorking = false;
+                    restoringPlaylist = false;
                     Store.Source active = store.source();
                     if (active == null || !active.file.equals(loaded.source.file)) {
                         syncCatalog();
@@ -442,26 +469,19 @@ public class MainActivity extends Activity {
                         return;
                     }
                     boolean same = savedSource != null && savedSource.id.equals(loaded.source.id);
-                    guideGeneration++;
-                    guideWorking = false;
-                    catalog = loaded;
-                    savedSource = loaded.source;
-                    sourceError = "";
-                    indexTitles(loaded.playlist);
+                    syncCatalog();
                     Diagnostics.log(this, "playlist_ready", "channels=" + loaded.playlist.channels.size() + " restored=" + restore);
-                    Store.SavedGuide latest = store.cachedGuide(loaded);
-                    guide = latest == null ? cached.guide : latest.guide;
-                    guideCheckedAt = latest == null ? cached.checkedAt : latest.checkedAt;
                     if (restore) playLastChannelOnStartup(loaded);
                     updateAiring();
                     render(refresh || restore);
-                    if ((!restore && !same) || (visible && !playbackMenu() && guideRefreshDue())) startGuide(true);
+                    if ((!restore && !same) || (!playbackMenu() && guideRefreshDue())) startGuide(true);
                     if (restore && visible) autoRefresh();
                 });
             } catch (IOException | SecurityException error) {
                 runOnUiThread(() -> {
                     if (isDestroyed()) return;
                     catalogWorking = false;
+                    restoringPlaylist = false;
                     sourceError = describe(error);
                     render(true);
                     Toast.makeText(this, sourceError, Toast.LENGTH_LONG).show();
@@ -490,8 +510,9 @@ public class MainActivity extends Activity {
     private void autoRefresh() {
         long now = System.currentTimeMillis();
         if (!playbackMenu() && savedSource != null && savedSource.isRemote() && !catalogWorking
-                && savedSource.updatedAt + PLAYLIST_AGE <= now && lastAutomaticRefresh + PLAYLIST_RETRY_AGE <= now) {
-            lastAutomaticRefresh = now;
+                && savedSource.updatedAt + PLAYLIST_AGE <= now
+                && store.beginAutomaticPlaylistRefresh(savedSource, now, PLAYLIST_RETRY_AGE)) {
+            Diagnostics.log(this, "playlist_refresh_start", "automatic=true");
             fetchPlaylist(savedSource.address, true);
         }
     }
@@ -506,43 +527,8 @@ public class MainActivity extends Activity {
     }
 
     private void startGuide(boolean keepCached) {
-        int generation = ++guideGeneration;
-        if (!keepCached) {
-            guide = new Guide();
-            updateAiring();
-        }
-        if (catalog == null || catalog.playlist.channels.isEmpty()) {
-            guideWorking = false;
-            return;
-        }
-        guideWorking = true;
-        Store.Catalog active = catalog;
-        Guide cached = guide;
-        String manual = store.manualGuide();
-        boolean publicSources = store.findPublicGuide();
-        long now = System.currentTimeMillis();
-        if (showingGuide()) queueMetadataRefresh();
-        else if (tab == SOURCES) render(true);
-        guideWorker.execute(() -> {
-            if (generation != guideGeneration) return;
-            long started = System.nanoTime();
-            Diagnostics.log(this, "guide_start", "channels=" + active.playlist.channels.size() + " public=" + publicSources);
-            Guide result = store.findGuide(active, manual, publicSources, now, () -> generation != guideGeneration);
-            result.fillGaps(cached, now);
-            if (generation != guideGeneration) return;
-            result.indexTitles(active.playlist.channels);
-            store.saveGuide(active.source, result, now);
-            Diagnostics.log(this, "guide_ready", "schedules=" + result.schedules.size() + Diagnostics.elapsed(started));
-            runOnUiThread(() -> {
-                if (isDestroyed() || generation != guideGeneration) return;
-                guide = result;
-                updateAiring();
-                guideCheckedAt = now;
-                guideWorking = false;
-                if (showingGuide()) queueMetadataRefresh();
-                else if (tab == SOURCES) render(true);
-            });
-        });
+        if (catalog == null || catalog.playlist.channels.isEmpty()) return;
+        store.updateGuide(catalog, keepCached);
     }
 
     private void selectTab(int next) {
@@ -1687,7 +1673,9 @@ public class MainActivity extends Activity {
             playlist.addView(text(this, "Обновлено " + format(UPDATED, savedSource.updatedAt), 12, MUTED, 400), MATCH, WRAP);
         }
         gap(playlist, 14);
-        if (catalogWorking) playlist.addView(text(this, "Загружаем плейлист…", 14, MINT, 500), MATCH, WRAP);
+        if (catalogWorking && (!restoringPlaylist || catalog == null)) playlist.addView(text(this,
+                catalog == null ? "Загружаем плейлист…" : "Обновляем плейлист…",
+                14, MINT, 500), MATCH, WRAP);
         else {
             playlist.addView(action(savedSource == null ? "Добавить ссылку" : "Изменить подписку", "link", true, this::showPlaylistDialog), MATCH, dp(this, 47));
             gap(playlist, 8);
@@ -1760,7 +1748,7 @@ public class MainActivity extends Activity {
                 this::showPlaybackTransparency), MATCH, dp(this, 46));
         gap(content, 22);
         panelTitle("IMDb и диагностика", "file");
-        content.addView(action("Обновить журнал в «Загрузках»", "file", false, this::saveDiagnosticsFile), MATCH, dp(this, 46));
+        content.addView(action("Сохранить новый журнал в «Загрузки»", "file", false, this::saveDiagnosticsFile), MATCH, dp(this, 46));
         gap(content, 22);
         panelTitle("Оформление", "theme");
         int selected = Math.max(0, java.util.Arrays.asList(THEME_KEYS).indexOf(store.theme()));
@@ -1956,7 +1944,6 @@ public class MainActivity extends Activity {
         if (catalogWorking) return;
         Store.Source removing = savedSource;
         catalogWorking = true;
-        guideGeneration++;
         guideWorking = false;
         render(true);
         catalogWorker.execute(() -> {

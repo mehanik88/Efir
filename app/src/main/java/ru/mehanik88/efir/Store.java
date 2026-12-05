@@ -3,6 +3,8 @@ package ru.mehanik88.efir;
 import android.content.Context;
 import android.content.SharedPreferences;
 import android.net.Uri;
+import android.os.Handler;
+import android.os.Looper;
 import android.util.AtomicFile;
 
 import org.json.JSONArray;
@@ -24,7 +26,11 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
 
 final class Store {
     private static final int GUIDE_CACHE_VERSION = 6;
@@ -40,6 +46,16 @@ final class Store {
     private static final Object GUIDE_LOCK = new Object();
     private static volatile Catalog currentCatalog;
     private static volatile SavedGuide currentGuide;
+    private static final ExecutorService GUIDE_WORKER = Executors.newSingleThreadExecutor();
+    private static final List<Runnable> GUIDE_LISTENERS = new CopyOnWriteArrayList<>();
+    private static final Handler GUIDE_EVENTS = new Handler(Looper.getMainLooper());
+    private static volatile GuideRequest guideRequest;
+
+    private static final class GuideRequest {
+        final Catalog catalog;
+
+        GuideRequest(Catalog catalog) { this.catalog = catalog; }
+    }
     private final Context context;
     private final SharedPreferences preferences;
     private final File directory;
@@ -203,6 +219,14 @@ final class Store {
                 preferences.getLong("updated_at", 0));
     }
 
+    boolean beginAutomaticPlaylistRefresh(Source source, long now, long retryDelay) {
+        String previousSource = preferences.getString("playlist_refresh_source", "");
+        long previousTime = preferences.getLong("playlist_refresh_time", 0);
+        if (source.id.equals(previousSource) && now >= previousTime && now - previousTime < retryDelay) return false;
+        preferences.edit().putString("playlist_refresh_source", source.id).putLong("playlist_refresh_time", now).apply();
+        return true;
+    }
+
     Catalog cachedCatalog(Source source) {
         Catalog cached = currentCatalog;
         return cached != null && source != null && cached.source.file.equals(source.file) ? cached : null;
@@ -305,11 +329,16 @@ final class Store {
         synchronized (GUIDE_LOCK) {
             SavedGuide cached = cachedGuide(catalog);
             if (cached != null) return cached;
+            long started = System.nanoTime();
             SavedGuide loaded = readGuide(guideFile(catalog.source));
             loaded.guide.indexTitles(catalog.playlist.channels);
             SavedGuide indexed = new SavedGuide(loaded.guide, loaded.checkedAt, catalog.source.file);
             Source active = source();
-            if (active != null && active.file.equals(catalog.source.file)) currentGuide = indexed;
+            if (active != null && active.file.equals(catalog.source.file)) {
+                currentGuide = indexed;
+                Diagnostics.log(context, "guide_cache", "schedules=" + indexed.guide.schedules.size() + Diagnostics.elapsed(started));
+                notifyGuideChanged();
+            }
             return indexed;
         }
     }
@@ -358,12 +387,72 @@ final class Store {
         }
     }
 
-    void saveGuide(Source source, Guide guide, long checkedAt) {
-        synchronized (GUIDE_LOCK) {
-            if (saveGuide(source, guideFile(source), guide, checkedAt)) {
-                currentGuide = new SavedGuide(guide, checkedAt, source.file);
+    void addGuideListener(Runnable listener) { GUIDE_LISTENERS.add(listener); }
+
+    void removeGuideListener(Runnable listener) { GUIDE_LISTENERS.remove(listener); }
+
+    boolean guideUpdating(Catalog catalog) {
+        GuideRequest request = guideRequest;
+        return request != null && request.catalog == catalog;
+    }
+
+    private static void notifyGuideChanged() {
+        GUIDE_EVENTS.post(() -> GUIDE_LISTENERS.forEach(Runnable::run));
+    }
+
+    // Requests come from the UI thread. A change to guide settings can supersede an in-flight request.
+    void updateGuide(Catalog catalog, boolean keepCached) {
+        if (catalog != currentCatalog || catalog.playlist.channels.isEmpty() || keepCached && guideUpdating(catalog)) return;
+        GuideRequest request = new GuideRequest(catalog);
+        guideRequest = request;
+        String manual = manualGuide();
+        boolean publicSources = findPublicGuide();
+        notifyGuideChanged();
+        GUIDE_WORKER.execute(() -> {
+            BooleanSupplier cancelled = () -> guideRequest != request || currentCatalog != catalog;
+            try {
+                if (cancelled.getAsBoolean()) return;
+                SavedGuide cached = readGuide(catalog);
+                if (cancelled.getAsBoolean()) return;
+                long now = System.currentTimeMillis();
+                long started = System.nanoTime();
+                Diagnostics.log(context, "guide_start", "channels=" + catalog.playlist.channels.size() + " public=" + publicSources);
+                Guide result = findGuide(catalog, manual, publicSources, now, cancelled, first -> {
+                    if (cancelled.getAsBoolean()) return;
+                    Guide preview = new Guide();
+                    preview.fillGaps(first, now);
+                    if (keepCached) preview.fillGaps(cached.guide, now);
+                    preview.indexTitles(catalog.playlist.channels);
+                    publishGuide(catalog, request, preview, cached.checkedAt);
+                    Diagnostics.log(context, "guide_available", "schedules=" + preview.schedules.size() + Diagnostics.elapsed(started));
+                });
+                if (cancelled.getAsBoolean()) return;
+                if (keepCached || result.schedules.isEmpty()) result.fillGaps(cached.guide, now);
+                result.indexTitles(catalog.playlist.channels);
+                if (cancelled.getAsBoolean()) return;
+                publishGuide(catalog, request, result, now);
+                boolean saved;
+                synchronized (GUIDE_LOCK) {
+                    if (cancelled.getAsBoolean()) return;
+                    saved = saveGuide(catalog.source, guideFile(catalog.source), result, now);
+                }
+                Diagnostics.log(context, "guide_ready", "schedules=" + result.schedules.size() + " saved=" + saved + Diagnostics.elapsed(started));
+            } finally {
+                GUIDE_EVENTS.post(() -> {
+                    if (guideRequest != request) return;
+                    guideRequest = null;
+                    notifyGuideChanged();
+                });
             }
+        });
+    }
+
+    private void publishGuide(Catalog catalog, GuideRequest request, Guide guide, long checkedAt) {
+        synchronized (GUIDE_LOCK) {
+            if (guideRequest != request || currentCatalog != catalog) return;
+            currentGuide = new SavedGuide(guide, checkedAt, catalog.source.file);
         }
+        notifyGuideChanged();
     }
 
     private boolean saveGuide(Source source, AtomicFile file, Guide guide, long checkedAt) {
@@ -419,10 +508,23 @@ final class Store {
         return new AtomicFile(new File(directory, "epg-one-" + source.id + ".json"));
     }
 
-    Guide findGuide(Catalog catalog, String manual, boolean publicSources, long now, BooleanSupplier cancelled) {
+    private Guide findGuide(Catalog catalog, String manual, boolean publicSources, long now,
+                            BooleanSupplier cancelled, Consumer<Guide> firstSchedule) {
         Playlist playlist = catalog.playlist;
         List<Playlist.Entry> channels = playlist.channels;
         Guide guide = new Guide();
+        Consumer<Guide> merge = new Consumer<Guide>() {
+            private boolean published;
+
+            @Override public void accept(Guide result) {
+                if (result == null || cancelled.getAsBoolean()) return;
+                guide.fillGaps(result, now);
+                if (!published && !guide.schedules.isEmpty()) {
+                    published = true;
+                    firstSchedule.accept(guide);
+                }
+            }
+        };
         Set<String> providers = new LinkedHashSet<>();
         if (!manual.isEmpty()) providers.add(manual);
         providers.addAll(playlist.guides);
@@ -431,7 +533,7 @@ final class Store {
             if (cancelled.getAsBoolean()) return guide;
             Guide loaded = downloadGuide(address, channels, now, true, cancelled);
             if (loaded == null) continue;
-            guide.fillGaps(loaded, now);
+            merge.accept(loaded);
             if (loaded.schedules.isEmpty()) continue;
             if (hasHost(address, "iptvx.one")) hasIptvx = true;
             Uri uri = Uri.parse(address);
@@ -445,21 +547,21 @@ final class Store {
             boolean covered = guide.covers(channels, now);
             if (country.equals("RU")) {
                 if (!hasIptvx && (!covered || guide.lacksDetails(channels, now, false))) {
-                    mergePublicGuide(guide, IPTVX, channels, now, cancelled);
+                    merge.accept(downloadGuide(IPTVX, channels, now, false, cancelled));
                 }
                 if (!hasEpgOne && !cancelled.getAsBoolean()
                         && (!guide.covers(channels, now) || guide.lacksDetails(channels, now, true))) {
                     boolean trustNumericIds = playlist.guides.stream().anyMatch(Store::isEpgOne)
                             || hasHost(catalog.source.address, "ilook.tv");
-                    guide.fillGaps(epgOneSupplement(catalog, now, trustNumericIds, cancelled), now);
+                    merge.accept(epgOneSupplement(catalog, now, trustNumericIds, cancelled));
                 }
             } else if (!covered && hasEpgShare(country)) {
                 String region = country.equals("GB") ? "UK1" : country.equals("US") ? "US2" : country + "1";
-                mergePublicGuide(guide, EPG_SHARE + region + ".xml.gz", channels, now, cancelled);
+                merge.accept(downloadGuide(EPG_SHARE + region + ".xml.gz", channels, now, false, cancelled));
             }
             String fallback = EPG_PW + country + ".xml.gz";
             if (!cancelled.getAsBoolean() && !guide.covers(channels, now) && hasEpgPw(country) && !providers.contains(fallback)) {
-                mergePublicGuide(guide, fallback, channels, now, cancelled);
+                merge.accept(downloadGuide(fallback, channels, now, false, cancelled));
             }
         }
         return guide;
@@ -496,11 +598,6 @@ final class Store {
     private static boolean hasEpgShare(String country) {
         return country.equals("KZ") || country.equals("US") || country.equals("GB")
                 || country.equals("DE") || country.equals("FR") || country.equals("UA");
-    }
-
-    private void mergePublicGuide(Guide guide, String address, List<Playlist.Entry> channels, long now, BooleanSupplier cancelled) {
-        Guide loaded = downloadGuide(address, channels, now, false, cancelled);
-        if (loaded != null) guide.fillGaps(loaded, now);
     }
 
     private Guide downloadGuide(String address, List<Playlist.Entry> channels, long now,

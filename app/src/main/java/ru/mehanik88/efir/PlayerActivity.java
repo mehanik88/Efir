@@ -321,6 +321,8 @@ public final class PlayerActivity extends Activity {
     }
 
     private void refreshProgramme() {
+        Store.SavedGuide downloaded = store.cachedGuide(catalog);
+        if (downloaded != null) guide = downloaded.guide;
         if (tunedChannel != null) putChannelInfo(getIntent(), tunedChannel, guide);
         bindChannelLogos();
         updateDescription();

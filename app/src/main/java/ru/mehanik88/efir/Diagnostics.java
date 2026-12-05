@@ -3,7 +3,6 @@ package ru.mehanik88.efir;
 import android.content.ContentResolver;
 import android.content.ContentValues;
 import android.content.Context;
-import android.content.SharedPreferences;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Environment;
@@ -19,21 +18,36 @@ import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
+import java.time.ZonedDateTime;
+import java.time.format.DateTimeFormatter;
 import java.util.ArrayDeque;
+import java.util.Locale;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 
 final class Diagnostics {
-    static final String DOWNLOAD_NAME = "Efir-diagnostics.txt";
+    private static final DateTimeFormatter FILE_TIME = DateTimeFormatter.ofPattern("uuuu-MM-dd_HH-mm-ss", Locale.ROOT);
     private static final int LIMIT = 1600;
     private static final ArrayDeque<String> pending = new ArrayDeque<>();
     private static final ScheduledExecutorService worker = Executors.newSingleThreadScheduledExecutor();
     private static boolean scheduled;
     private static boolean downloadScheduled;
+    private static String sessionName = reportName();
+    private static Uri sessionDownload;
+    private static File sessionFile;
 
     private Diagnostics() { }
+
+    static void beginSession() {
+        String name = reportName();
+        worker.execute(() -> {
+            sessionName = name;
+            sessionDownload = null;
+            sessionFile = null;
+        });
+    }
 
     // Callers supply event types, counters, durations and exception classes only.
     static synchronized void log(Context context, String event, String details) {
@@ -49,7 +63,7 @@ final class Diagnostics {
                     downloadScheduled = true;
                     worker.schedule(() -> {
                         downloadScheduled = false;
-                        try { copyToDownloads(app); }
+                        try { copyToDownloads(app, sessionName, true); }
                         catch (IOException | SecurityException ignored) { }
                     }, 3, TimeUnit.SECONDS);
                 }
@@ -59,10 +73,11 @@ final class Diagnostics {
 
     static void exportToDownloads(Context context, Consumer<Boolean> complete) {
         Context app = context.getApplicationContext();
+        String name = reportName();
         worker.execute(() -> {
             try {
                 flush(privateFile(app));
-                copyToDownloads(app);
+                copyToDownloads(app, name, false);
                 complete.accept(true);
             } catch (IOException | SecurityException ignored) {
                 complete.accept(false);
@@ -74,35 +89,45 @@ final class Diagnostics {
         return new AtomicFile(new File(app.getFilesDir(), "efir-diagnostics.txt"));
     }
 
-    private static void copyToDownloads(Context app) throws IOException {
+    private static String reportName() {
+        return "Efir-diagnostics-" + FILE_TIME.format(ZonedDateTime.now()) + ".txt";
+    }
+
+    private static void copyToDownloads(Context app, String name, boolean session) throws IOException {
         byte[] report = privateFile(app).readFully();
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            if (session && sessionFile != null && sessionFile.isFile()) {
+                writeLegacyReport(sessionFile, report);
+                return;
+            }
             File downloads = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
-            if (!downloads.isDirectory() && !downloads.mkdirs()) throw new IOException("Downloads unavailable");
-            AtomicFile destination = new AtomicFile(new File(downloads, DOWNLOAD_NAME));
-            FileOutputStream stream = destination.startWrite();
+            if (!downloads.isDirectory() && !downloads.mkdirs() && !downloads.isDirectory()) {
+                throw new IOException("Downloads unavailable");
+            }
+            File destination = new File(downloads, name);
+            for (int i = 1; !destination.createNewFile(); i++) {
+                destination = new File(downloads, name.substring(0, name.length() - 4) + "-" + i + ".txt");
+            }
             try {
-                stream.write(report);
-                destination.finishWrite(stream);
-            } catch (IOException error) {
-                destination.failWrite(stream);
+                writeLegacyReport(destination, report);
+                if (session) sessionFile = destination;
+            } catch (IOException | SecurityException error) {
+                destination.delete();
                 throw error;
             }
             return;
         }
-        SharedPreferences preferences = app.getSharedPreferences("diagnostics", Context.MODE_PRIVATE);
         ContentResolver resolver = app.getContentResolver();
-        String previous = preferences.getString("download", "");
-        if (!previous.isEmpty()) {
+        if (session && sessionDownload != null) {
             try {
-                writeReport(resolver, Uri.parse(previous), report);
+                writeReport(resolver, sessionDownload, report);
                 return;
             } catch (FileNotFoundException | SecurityException ignored) {
-                preferences.edit().remove("download").apply();
+                sessionDownload = null;
             }
         }
         ContentValues values = new ContentValues();
-        values.put(MediaStore.Downloads.DISPLAY_NAME, DOWNLOAD_NAME);
+        values.put(MediaStore.Downloads.DISPLAY_NAME, name);
         values.put(MediaStore.Downloads.MIME_TYPE, "text/plain");
         values.put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS);
         values.put(MediaStore.Downloads.IS_PENDING, 1);
@@ -113,9 +138,21 @@ final class Diagnostics {
             values.clear();
             values.put(MediaStore.Downloads.IS_PENDING, 0);
             if (resolver.update(destination, values, null, null) == 0) throw new IOException("Cannot publish report");
-            preferences.edit().putString("download", destination.toString()).apply();
+            if (session) sessionDownload = destination;
         } catch (IOException | SecurityException error) {
             resolver.delete(destination, null, null);
+            throw error;
+        }
+    }
+
+    private static void writeLegacyReport(File destination, byte[] report) throws IOException {
+        AtomicFile file = new AtomicFile(destination);
+        FileOutputStream stream = file.startWrite();
+        try {
+            stream.write(report);
+            file.finishWrite(stream);
+        } catch (IOException error) {
+            file.failWrite(stream);
             throw error;
         }
     }
