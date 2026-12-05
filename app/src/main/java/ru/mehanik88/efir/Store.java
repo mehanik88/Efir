@@ -36,6 +36,10 @@ final class Store {
     private static final String IPTVX = "https://iptvx.one/epg/epg.xml.gz";
     private static final String EPG_PW = "https://epg.pw/xmltv/epg_";
     private static final String EPG_SHARE = "https://epgshare01.online/epgshare01/epg_ripper_";
+    private static final Object CATALOG_LOCK = new Object();
+    private static final Object GUIDE_LOCK = new Object();
+    private static volatile Catalog currentCatalog;
+    private static volatile SavedGuide currentGuide;
     private final Context context;
     private final SharedPreferences preferences;
     private final File directory;
@@ -90,10 +94,16 @@ final class Store {
     static final class SavedGuide {
         final Guide guide;
         final long checkedAt;
+        final String playlistFile;
 
         SavedGuide(Guide guide, long checkedAt) {
+            this(guide, checkedAt, "");
+        }
+
+        SavedGuide(Guide guide, long checkedAt, String playlistFile) {
             this.guide = guide;
             this.checkedAt = checkedAt;
+            this.playlistFile = playlistFile;
         }
     }
 
@@ -183,7 +193,23 @@ final class Store {
                 preferences.getLong("updated_at", 0));
     }
 
+    Catalog cachedCatalog(Source source) {
+        Catalog cached = currentCatalog;
+        return cached != null && source != null && cached.source.file.equals(source.file) ? cached : null;
+    }
+
     Catalog readCatalog(Source source) throws IOException {
+        synchronized (CATALOG_LOCK) {
+            Catalog cached = cachedCatalog(source);
+            if (cached != null) return cached;
+            Catalog loaded = parseCatalog(source);
+            Source active = source();
+            if (active != null && active.file.equals(source.file)) currentCatalog = loaded;
+            return loaded;
+        }
+    }
+
+    private Catalog parseCatalog(Source source) throws IOException {
         try (InputStream input = new FileInputStream(new File(directory, source.file))) {
             return new Catalog(source, Playlist.read(input, source.base));
         }
@@ -216,17 +242,20 @@ final class Store {
                 output.getFD().sync();
             }
             Source source = new Source(id, address, base, destination.getName(), name, System.currentTimeMillis());
-            Catalog catalog = readCatalog(source);
-            if (!preferences.edit().putString("source_id", source.id).putString("address", source.address)
-                    .putString("base", source.base).putString("playlist_file", source.file).putString("name", source.name)
-                    .putLong("updated_at", source.updatedAt).commit()) throw new IOException("Не удалось сохранить плейлист.");
-            saved = true;
-            if (previous != null) {
-                new File(directory, previous.file).delete();
-                if (!source.id.equals(previous.id)) {
-                    preferences.edit().remove("recent_channels_" + previous.id).apply();
-                    guideFile(previous).delete();
-                    epgOneFile(previous).delete();
+            Catalog catalog = parseCatalog(source);
+            synchronized (CATALOG_LOCK) {
+                Source active = source();
+                if (active == null ? previous != null : previous == null || !active.file.equals(previous.file)) {
+                    throw new IOException("Плейлист уже изменён. Повторите обновление.");
+                }
+                if (!preferences.edit().putString("source_id", source.id).putString("address", source.address)
+                        .putString("base", source.base).putString("playlist_file", source.file).putString("name", source.name)
+                        .putLong("updated_at", source.updatedAt).commit()) throw new IOException("Не удалось сохранить плейлист.");
+                currentCatalog = catalog;
+                saved = true;
+                if (previous != null) {
+                    new File(directory, previous.file).delete();
+                    if (!source.id.equals(previous.id)) clearSourceData(previous);
                 }
             }
             return catalog;
@@ -235,19 +264,44 @@ final class Store {
         }
     }
 
-    synchronized void remove(Source source) throws IOException {
-        if (!preferences.edit().remove("source_id").remove("address").remove("base").remove("playlist_file")
-                .remove("name").remove("updated_at").commit()) throw new IOException("Не удалось удалить подписку.");
-        if (source != null) {
-            preferences.edit().remove("recent_channels_" + source.id).apply();
+    void remove(Source source) throws IOException {
+        synchronized (CATALOG_LOCK) {
+            Source active = source();
+            if (active == null) return;
+            if (source == null || !active.file.equals(source.file)) throw new IOException("Плейлист уже изменён.");
+            if (!preferences.edit().remove("source_id").remove("address").remove("base").remove("playlist_file")
+                    .remove("name").remove("updated_at").commit()) throw new IOException("Не удалось удалить подписку.");
+            currentCatalog = null;
             new File(directory, source.file).delete();
+            clearSourceData(source);
+        }
+    }
+
+    private void clearSourceData(Source source) {
+        synchronized (GUIDE_LOCK) {
+            currentGuide = null;
+            preferences.edit().remove("recent_channels_" + source.id).apply();
             guideFile(source).delete();
             epgOneFile(source).delete();
         }
     }
 
-    SavedGuide readGuide(Source source) {
-        return readGuide(guideFile(source));
+    SavedGuide cachedGuide(Catalog catalog) {
+        SavedGuide cached = currentGuide;
+        return cached != null && catalog != null && cached.playlistFile.equals(catalog.source.file) ? cached : null;
+    }
+
+    SavedGuide readGuide(Catalog catalog) {
+        synchronized (GUIDE_LOCK) {
+            SavedGuide cached = cachedGuide(catalog);
+            if (cached != null) return cached;
+            SavedGuide loaded = readGuide(guideFile(catalog.source));
+            loaded.guide.indexTitles(catalog.playlist.channels);
+            SavedGuide indexed = new SavedGuide(loaded.guide, loaded.checkedAt, catalog.source.file);
+            Source active = source();
+            if (active != null && active.file.equals(catalog.source.file)) currentGuide = indexed;
+            return indexed;
+        }
     }
 
     private SavedGuide readGuide(AtomicFile file) {
@@ -295,12 +349,16 @@ final class Store {
     }
 
     void saveGuide(Source source, Guide guide, long checkedAt) {
-        saveGuide(source, guideFile(source), guide, checkedAt);
+        synchronized (GUIDE_LOCK) {
+            if (saveGuide(source, guideFile(source), guide, checkedAt)) {
+                currentGuide = new SavedGuide(guide, checkedAt, source.file);
+            }
+        }
     }
 
-    private synchronized void saveGuide(Source source, AtomicFile file, Guide guide, long checkedAt) {
+    private boolean saveGuide(Source source, AtomicFile file, Guide guide, long checkedAt) {
         Source active = source();
-        if (active == null || !active.id.equals(source.id)) return;
+        if (active == null || !active.file.equals(source.file)) return false;
         FileOutputStream stream = null;
         try {
             JSONObject programmes = new JSONObject();
@@ -336,8 +394,10 @@ final class Store {
             stream = file.startWrite();
             stream.write(saved.toString().getBytes(StandardCharsets.UTF_8));
             file.finishWrite(stream);
+            return true;
         } catch (JSONException | IOException ignored) {
             if (stream != null) file.failWrite(stream);
+            return false;
         }
     }
 
@@ -397,11 +457,16 @@ final class Store {
 
     private Guide epgOneSupplement(Catalog catalog, long now, boolean trustNumericIds, BooleanSupplier cancelled) {
         AtomicFile file = epgOneFile(catalog.source);
-        SavedGuide cached = readGuide(file);
+        SavedGuide cached;
+        synchronized (GUIDE_LOCK) {
+            cached = readGuide(file);
+        }
         if (cached.checkedAt >= catalog.source.updatedAt && now - cached.checkedAt < EPG_ONE_CACHE_AGE) return cached.guide;
         Guide loaded = downloadGuide(EPG_ONE, catalog.playlist.channels, now, trustNumericIds, cancelled);
         if (loaded == null) return cached.guide;
-        if (!cancelled.getAsBoolean()) saveGuide(catalog.source, file, loaded, now);
+        synchronized (GUIDE_LOCK) {
+            if (!cancelled.getAsBoolean()) saveGuide(catalog.source, file, loaded, now);
+        }
         return loaded;
     }
 

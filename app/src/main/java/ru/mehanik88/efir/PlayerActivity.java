@@ -14,7 +14,6 @@ import android.os.Bundle;
 import android.text.TextUtils;
 import android.view.Gravity;
 import android.view.KeyEvent;
-import android.view.ViewGroup;
 import android.view.View;
 import android.view.WindowInsets;
 import android.view.WindowInsetsController;
@@ -22,7 +21,6 @@ import android.view.WindowManager;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.TextView;
-import android.widget.Toast;
 
 import androidx.annotation.OptIn;
 import androidx.media3.common.AudioAttributes;
@@ -39,10 +37,8 @@ import androidx.media3.ui.AspectRatioFrameLayout;
 import androidx.media3.ui.PlayerView;
 
 import java.io.IOException;
-import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
-import java.util.Objects;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.Locale;
@@ -51,7 +47,7 @@ import static ru.mehanik88.efir.Ui.*;
 
 @OptIn(markerClass = UnstableApi.class)
 public final class PlayerActivity extends Activity {
-    static final String SECTION_RESULT = "section";
+    private static final int PLAYBACK_MENU = 40;
     private static final String[] SCALE_NAMES = {"По размеру экрана", "Заполнить с обрезкой", "Растянуть"};
     private static final int[] SCALE_MODES = {AspectRatioFrameLayout.RESIZE_MODE_FIT,
             AspectRatioFrameLayout.RESIZE_MODE_ZOOM, AspectRatioFrameLayout.RESIZE_MODE_FILL};
@@ -77,14 +73,11 @@ public final class PlayerActivity extends Activity {
             root.postDelayed(this, 30_000L);
         }
     };
-    private LinearLayout layout, channelOverlay;
-    private LiveBrowser browser;
+    private boolean menuOpen;
     private Store.Catalog catalog;
     private Guide guide = new Guide();
     private final ExecutorService catalogWorker = Executors.newSingleThreadExecutor();
     private List<Playlist.Entry> recentCycle = Collections.emptyList();
-    private String browserGroup;
-    private boolean loadingChannels, openChannelsWhenLoaded;
     private int remoteKey = KeyEvent.KEYCODE_UNKNOWN;
     private String address, mimeType;
     private boolean live, fullScreen, forcedLandscape, compactLandscape, triedHls, playWhenReady = true;
@@ -165,7 +158,7 @@ public final class PlayerActivity extends Activity {
             }
             return insets;
         });
-        layout = column(this);
+        LinearLayout layout = column(this);
         root.addView(layout, MATCH, MATCH);
         header = row(this);
         header.setBackgroundColor(Ui.day(this) ? color(this, BG) : Color.BLACK);
@@ -181,6 +174,8 @@ public final class PlayerActivity extends Activity {
         title.setSingleLine();
         title.setEllipsize(TextUtils.TruncateAt.END);
         header.addView(title, new LinearLayout.LayoutParams(0, WRAP, 1));
+        header.addView(iconButton("guide", "Разделы Эфира", this::openChannels), dp(this, 44), dp(this, 44));
+        gap(header, 8);
         header.addView(iconButton("scale", "Размер изображения", this::showScale), dp(this, 44), dp(this, 44));
         gap(header, 8);
         header.addView(iconButton("expand", "На весь экран", () -> setFullScreen(!fullScreen)), dp(this, 44), dp(this, 44));
@@ -215,6 +210,8 @@ public final class PlayerActivity extends Activity {
         fullTitle.setShadowLayer(dp(this, 3), 0, dp(this, 1), Color.BLACK);
         fullTitle.setEllipsize(TextUtils.TruncateAt.END);
         fullHeader.addView(fullTitle, new LinearLayout.LayoutParams(0, WRAP, 1));
+        fullHeader.addView(iconButton("guide", "Разделы Эфира", this::openChannels), dp(this, 48), dp(this, 48));
+        gap(fullHeader, 8);
         fullHeader.addView(iconButton("scale", "Размер изображения", this::showScale), dp(this, 48), dp(this, 48));
         fullControls.addView(fullHeader, MATCH, WRAP);
         fullDescription = text(this, "", 14, WHITE, 500);
@@ -324,8 +321,7 @@ public final class PlayerActivity extends Activity {
     }
 
     private void refreshProgramme() {
-        if (tunedChannel == null) return;
-        putChannelInfo(getIntent(), tunedChannel, guide);
+        if (tunedChannel != null) putChannelInfo(getIntent(), tunedChannel, guide);
         bindChannelLogos();
         updateDescription();
     }
@@ -398,6 +394,7 @@ public final class PlayerActivity extends Activity {
         }
         bannerRequested = false;
         if (player != null) {
+            Diagnostics.log(this, "player_stop", "menu_open=" + menuOpen);
             position = player.getCurrentPosition();
             playWhenReady = player.getPlayWhenReady();
             surface.setPlayer(null);
@@ -448,7 +445,7 @@ public final class PlayerActivity extends Activity {
     private void updateOverlay() {
         boolean controls = fullScreen && surface.isControllerFullyVisible();
         if (fullControls != null) fullControls.setVisibility(controls ? View.VISIBLE : View.GONE);
-        if (channelBanner != null) channelBanner.setVisibility(fullScreen && !controls && bannerRequested && channelOverlay == null
+        if (channelBanner != null) channelBanner.setVisibility(fullScreen && !controls && bannerRequested && !menuOpen
                 ? View.VISIBLE : View.GONE);
     }
 
@@ -492,12 +489,12 @@ public final class PlayerActivity extends Activity {
             }
             return true;
         }
-        if (player == null || channelOverlay != null || surface.isControllerFullyVisible()) {
+        if (player == null || menuOpen || surface.isControllerFullyVisible()) {
             return super.dispatchKeyEvent(event);
         }
         boolean videoKey = key == KeyEvent.KEYCODE_DPAD_UP || key == KeyEvent.KEYCODE_DPAD_CENTER
                 || key == KeyEvent.KEYCODE_ENTER || key == KeyEvent.KEYCODE_NUMPAD_ENTER;
-        boolean channelKey = live && (key == KeyEvent.KEYCODE_DPAD_DOWN || key == KeyEvent.KEYCODE_DPAD_LEFT
+        boolean channelKey = key == KeyEvent.KEYCODE_DPAD_DOWN || live && (key == KeyEvent.KEYCODE_DPAD_LEFT
                 || key == KeyEvent.KEYCODE_DPAD_RIGHT || key == KeyEvent.KEYCODE_CHANNEL_UP
                 || key == KeyEvent.KEYCODE_CHANNEL_DOWN || key == KeyEvent.KEYCODE_PAGE_UP
                 || key == KeyEvent.KEYCODE_PAGE_DOWN);
@@ -538,7 +535,7 @@ public final class PlayerActivity extends Activity {
     private void loadChannels() {
         Store.Source source = store.source();
         if (source == null || !source.id.equals(extra("source_id"))) return;
-        loadingChannels = true;
+        recentCycle = Collections.emptyList();
         catalogWorker.execute(() -> {
             Store.Catalog loaded;
             try {
@@ -547,10 +544,11 @@ public final class PlayerActivity extends Activity {
                 loaded = null;
             }
             Store.Catalog result = loaded;
-            Guide saved = loaded == null ? new Guide() : store.readGuide(source).guide;
+            Guide saved = loaded == null ? new Guide() : store.readGuide(loaded).guide;
             runOnUiThread(() -> {
                 if (isDestroyed() || isFinishing()) return;
-                loadingChannels = false;
+                Store.Source active = store.source();
+                if (active == null || !source.file.equals(active.file) || !source.id.equals(extra("source_id"))) return;
                 catalog = result;
                 guide = saved;
                 if (catalog != null) {
@@ -560,10 +558,6 @@ public final class PlayerActivity extends Activity {
                         tunedChannel = channels.get(current);
                         refreshProgramme();
                     }
-                }
-                if (openChannelsWhenLoaded) {
-                    openChannelsWhenLoaded = false;
-                    openChannels();
                 }
             });
         });
@@ -592,22 +586,27 @@ public final class PlayerActivity extends Activity {
     }
 
     private void switchChannel(Playlist.Entry channel, boolean keepCycle) {
-        closeChannels();
-        if (extra("channel_key").equals(LiveBrowser.channelKey(channel)) && address.equals(channel.url)
-                && extra("agent").equals(channel.userAgent) && extra("referer").equals(channel.referer)) return;
-        String sourceId = extra("source_id");
-        Intent next = intent(this, channel).putExtra("source_id", sourceId);
+        Intent next = intent(this, channel).putExtra("source_id", extra("source_id"));
+        putChannelInfo(next, channel, guide);
+        tune(next, channel, keepCycle);
+    }
+
+    private void tune(Intent next, Playlist.Entry channel, boolean keepCycle) {
+        if (extra("source_id").equals(next.getStringExtra("source_id"))
+                && extra("channel_key").equals(next.getStringExtra("channel_key"))
+                && address.equals(next.getStringExtra("url")) && extra("type").equals(next.getStringExtra("type"))
+                && extra("agent").equals(next.getStringExtra("agent")) && extra("referer").equals(next.getStringExtra("referer"))) return;
         setIntent(next);
         tunedChannel = channel;
-        store.rememberChannel(sourceId, extra("channel_key"));
+        store.rememberChannel(extra("source_id"), extra("channel_key"));
         if (!keepCycle) recentCycle = Collections.emptyList();
         readStream();
         position = 0;
         playWhenReady = true;
         triedHls = false;
-        title.setText(channel.title);
-        fullTitle.setText(channel.title);
-        bannerTitle.setText(channel.title);
+        title.setText(extra("title"));
+        fullTitle.setText(extra("title"));
+        bannerTitle.setText(extra("title"));
         refreshProgramme();
         showChannelBanner();
         errorPanel.setVisibility(View.GONE);
@@ -616,91 +615,74 @@ public final class PlayerActivity extends Activity {
     }
 
     private void openChannels() {
-        if (channelOverlay != null) return;
-        if (loadingChannels) {
-            openChannelsWhenLoaded = true;
-            return;
-        }
-        if (catalog == null || catalog.playlist.channels.isEmpty()) {
-            Toast.makeText(this, "Список каналов недоступен", Toast.LENGTH_SHORT).show();
-            return;
-        }
-        browserGroup = extra("channel_group");
+        if (menuOpen || player == null) return;
+        menuOpen = true;
         surface.hideController();
-        layout.setDescendantFocusability(ViewGroup.FOCUS_BLOCK_DESCENDANTS);
-        layout.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
-        channelOverlay = row(this);
-        channelOverlay.setLayoutDirection(View.LAYOUT_DIRECTION_LTR);
-        channelOverlay.setClickable(true);
-        LinearLayout navigation = column(this);
-        navigation.setBackgroundColor(color(this, NAV));
-        padding(navigation, 6, 12, 6, 8);
-        boolean compact = getResources().getConfiguration().screenWidthDp < 600;
-        navigation.addView(MainActivity.sectionButton(this, MainActivity.WATCH, MainActivity.LIVE, compact, false,
-                () -> openMainSection(MainActivity.WATCH)), MATCH, dp(this, compact ? 48 : 66));
-        gap(navigation, 8);
-        navigation.addView(MainActivity.sectionButton(this, MainActivity.LIVE, MainActivity.LIVE, compact, false,
-                () -> browser.focusCurrentChannel()), MATCH, dp(this, compact ? 48 : 66));
-        gap(navigation, 8);
-        navigation.addView(MainActivity.sectionButton(this, MainActivity.SOURCES, MainActivity.LIVE, compact, false,
-                () -> openMainSection(MainActivity.SOURCES)), MATCH, dp(this, compact ? 48 : 66));
-        channelOverlay.addView(navigation, dp(this, compact ? 60 : 124), MATCH);
-        LinearLayout panel = column(this);
-        channelOverlay.addView(panel, new LinearLayout.LayoutParams(0, MATCH, 1));
-        LinearLayout top = row(this);
-        padding(top, 12, 4, 12, 4);
-        top.addView(iconButton("back", "Вернуться к видео", this::closeChannels), dp(this, 44), dp(this, 44));
-        TextView heading = text(this, "Сейчас", 19, WHITE, 700);
-        heading.setGravity(Gravity.CENTER_VERTICAL);
-        top.addView(heading, new LinearLayout.LayoutParams(0, dp(this, 44), 1));
-        panel.addView(top, MATCH, WRAP);
-        browser = new LiveBrowser(this, channelLogos, group -> {
-            browserGroup = group;
-            renderChannels(false);
-        }, channel -> { }, channel -> switchChannel(channel, false),
-                (channel, programme) -> new AlertDialog.Builder(this).setTitle(programme.title)
-                        .setMessage(programme.info.description).setPositiveButton("Закрыть", null).show(), null, true);
-        browser.setPanelTransparency(store.playbackTransparency());
-        panel.addView(browser.view(), new LinearLayout.LayoutParams(MATCH, 0, 1));
-        root.addView(channelOverlay, MATCH, MATCH);
         updateOverlay();
-        renderChannels(true);
+        Intent menu = new Intent(this, PlaybackMenuActivity.class)
+                .putExtra("source_id", extra("source_id"))
+                .putExtra("channel_key", live ? extra("channel_key") : null)
+                .putExtra("channel_group", live ? extra("channel_group") : null)
+                .putExtra("fullscreen", fullScreen);
+        startActivityForResult(menu, PLAYBACK_MENU);
         Diagnostics.log(this, "player_browser", "opened=true");
     }
 
-    private void renderChannels(boolean focus) {
-        List<Playlist.Entry> recent = store.recentChannels(catalog);
-        List<LiveBrowser.Group> groups = LiveBrowser.groups(catalog.playlist.channels, recent.size());
-        int groupIndex = 0;
-        for (int i = 1; i < groups.size(); i++) {
-            if (Objects.equals(browserGroup, groups.get(i).key)) groupIndex = i;
-        }
-        browserGroup = groups.get(groupIndex).key;
-        List<Playlist.Entry> channels = new ArrayList<>();
-        if (LiveBrowser.RECENT.equals(browserGroup)) channels.addAll(recent);
-        else for (Playlist.Entry channel : catalog.playlist.channels) {
-            if (browserGroup == null || browserGroup.equals(channel.group)) channels.add(channel);
-        }
-        int current = channelIndex(channels);
-        int selected = current < 0 && !channels.isEmpty() ? 0 : current;
-        browser.show(groups, groupIndex, channels, selected, guide, System.currentTimeMillis(), false, false);
-        if (focus) browser.focusChannel(selected);
-    }
-
-    private void openMainSection(int section) {
-        setResult(RESULT_OK, new Intent().putExtra(SECTION_RESULT, section));
-        finish();
-    }
-
-    private void closeChannels() {
-        if (channelOverlay == null) return;
-        root.removeView(channelOverlay);
-        channelOverlay = null;
-        browser = null;
-        updateOverlay();
-        layout.setDescendantFocusability(ViewGroup.FOCUS_BEFORE_DESCENDANTS);
-        layout.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_AUTO);
+    @Override protected void onActivityResult(int requestCode, int resultCode, Intent result) {
+        super.onActivityResult(requestCode, resultCode, result);
+        if (requestCode != PLAYBACK_MENU) return;
+        menuOpen = false;
         surface.requestFocus();
+        updateOverlay();
+        if (resultCode != RESULT_OK || result == null) {
+            if (live) syncChannels();
+            return;
+        }
+        if (!live || !result.getBooleanExtra("live", false)) {
+            startActivity(result.setClass(this, PlayerActivity.class));
+            finish();
+            return;
+        }
+        Store.Source source = store.source();
+        Store.Catalog next = store.cachedCatalog(source);
+        if (next != null && next.source.id.equals(result.getStringExtra("source_id"))) {
+            catalog = next;
+            Store.SavedGuide saved = store.cachedGuide(next);
+            guide = saved == null ? new Guide() : saved.guide;
+        } else {
+            catalog = null;
+            guide = new Guide();
+        }
+        Playlist.Entry channel = null;
+        if (catalog != null) {
+            for (Playlist.Entry entry : catalog.playlist.channels) {
+                if (entry.url.equals(result.getStringExtra("url"))
+                        && LiveBrowser.channelKey(entry).equals(result.getStringExtra("channel_key"))) {
+                    channel = entry;
+                    break;
+                }
+            }
+        }
+        tune(result, channel, false);
+        if (catalog == null) loadChannels();
+    }
+
+    private void syncChannels() {
+        Store.Source source = store.source();
+        if (source == null || !source.id.equals(extra("source_id"))) {
+            catalog = null;
+            recentCycle = Collections.emptyList();
+            return;
+        }
+        if (catalog == null || !source.file.equals(catalog.source.file)) {
+            loadChannels();
+        } else {
+            Store.SavedGuide updated = store.cachedGuide(catalog);
+            if (updated != null && updated.guide != guide) {
+                guide = updated.guide;
+                refreshProgramme();
+            }
+        }
     }
 
     @Override protected void onDestroy() {
@@ -710,8 +692,7 @@ public final class PlayerActivity extends Activity {
     }
 
     @Override public void onBackPressed() {
-        if (channelOverlay != null) closeChannels();
-        else if (surface != null && surface.isControllerFullyVisible()) {
+        if (surface != null && surface.isControllerFullyVisible()) {
             surface.hideController();
             surface.setControllerShowTimeoutMs(5000);
         }

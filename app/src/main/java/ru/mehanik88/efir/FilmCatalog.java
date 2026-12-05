@@ -80,7 +80,8 @@ final class FilmCatalog {
     private final Set<String> waitingForImdb = new HashSet<>();
     private final Set<String> checkingImdb = new HashSet<>();
     private final Runnable ratingBatch = this::runRatingBatch;
-    private final Runnable listener;
+    private static FilmCatalog shared;
+    private final Set<Runnable> listeners = new HashSet<>();
     private boolean closed, batchScheduled;
 
     private static final class Cached {
@@ -119,12 +120,24 @@ final class FilmCatalog {
         }
     }
 
-    FilmCatalog(Context context, Runnable listener) {
+    static FilmCatalog acquire(Context context, Runnable listener) {
+        if (shared == null) shared = new FilmCatalog(context);
+        shared.listeners.add(listener);
+        return shared;
+    }
+
+    void release(Runnable listener) {
+        listeners.remove(listener);
+        if (!listeners.isEmpty()) return;
+        close();
+        shared = null;
+    }
+
+    private FilmCatalog(Context context) {
         this.context = context.getApplicationContext();
         cache = new File(this.context.getCacheDir(), "film-info");
         index = new FilmIndex(this.context);
         history = new RatingHistory(this.context);
-        this.listener = listener;
     }
 
     Airing.Info enrich(Airing.Info original) {
@@ -160,7 +173,7 @@ final class FilmCatalog {
         long expires = now + 5 * 60_000L;
         rejected.put(rejectedKey, expires);
         if (url.startsWith("https://images.metahub.space/")) rejected.put("cinemeta\n" + key, expires);
-        listener.run();
+        listeners.forEach(Runnable::run);
     }
 
     void setAiring(List<Airing.Entry> entries) {
@@ -222,7 +235,7 @@ final class FilmCatalog {
 
     private void ratingChanged() {
         if (!ratingQueue.isEmpty()) scheduleRatingWork(System.currentTimeMillis());
-        listener.run();
+        listeners.forEach(Runnable::run);
     }
 
     private void scheduleRatingWork(long when) {
@@ -255,7 +268,7 @@ final class FilmCatalog {
         }
         if (!changes.isEmpty()) {
             HISTORY_WORKER.execute(() -> history.save(changes));
-            listener.run();
+            listeners.forEach(Runnable::run);
         }
         queueLocalTitles(local);
         queueNetworkTitles(remote, now);
@@ -623,7 +636,7 @@ final class FilmCatalog {
         return new Scores(imdb, kp, expires, attempt.retry);
     }
 
-    void close() {
+    private void close() {
         closed = true;
         main.removeCallbacksAndMessages(null);
         lookups.shutdownNow();

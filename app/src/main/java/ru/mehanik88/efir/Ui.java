@@ -43,10 +43,15 @@ final class Ui {
     private static final Typeface DISPLAY = Typeface.create("sans-serif", Typeface.BOLD);
 
     static void applyTheme(Activity activity, String preference) {
+        applyTheme(activity, preference, false);
+    }
+
+    static void applyTheme(Activity activity, String preference, boolean overlay) {
         boolean day = preference.equals("day") || (preference.equals("system")
                 && (activity.getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK)
                 == Configuration.UI_MODE_NIGHT_NO);
-        activity.setTheme(day ? R.style.AppThemeDay : R.style.AppTheme);
+        if (overlay) activity.setTheme(day ? R.style.PlaybackMenuThemeDay : R.style.PlaybackMenuTheme);
+        else activity.setTheme(day ? R.style.AppThemeDay : R.style.AppTheme);
     }
 
     static boolean day(Context context) {

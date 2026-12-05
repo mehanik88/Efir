@@ -1,5 +1,6 @@
 package ru.mehanik88.efir;
 
+import android.Manifest;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.Context;
@@ -67,9 +68,9 @@ import ru.mehanik88.efir.FilmCatalog.RatingState;
 
 import static ru.mehanik88.efir.Ui.*;
 
-public final class MainActivity extends Activity {
+public class MainActivity extends Activity {
     static final int WATCH = 0, LIVE = 1, SOURCES = 2;
-    private static final int FILE_PICKER = 40, DIAGNOSTICS_PICKER = 41, PLAYER = 42;
+    private static final int FILE_PICKER = 40, DIAGNOSTICS_PERMISSION = 41;
     private static final int PAGE_SIZE = 30;
     private static final long PLAYLIST_RETRY_AGE = 4 * 3_600_000L;
     private static final long PLAYLIST_AGE = 12 * 3_600_000L;
@@ -94,7 +95,7 @@ public final class MainActivity extends Activity {
     private Runnable refreshGuideProgramme;
     private final Runnable ticker = new Runnable() {
         @Override public void run() {
-            if (guideRefreshDue()) startGuide(true);
+            if (!playbackMenu() && guideRefreshDue()) startGuide(true);
             else if (catalog != null && showingGuide()) queueMetadataRefresh();
             handler.postDelayed(this, DISPLAY_REFRESH);
         }
@@ -102,7 +103,9 @@ public final class MainActivity extends Activity {
 
     private final Runnable airingTicker = new Runnable() {
         @Override public void run() {
-            if (updateAiring() && tab == WATCH && !playlistMode) queueMetadataRefresh();
+            boolean changed = syncCatalog();
+            if ((updateAiring() || changed) && showingGuide()) queueMetadataRefresh();
+            else if (changed && visible) render(true);
             handler.postDelayed(this, DISPLAY_REFRESH);
         }
     };
@@ -155,21 +158,33 @@ public final class MainActivity extends Activity {
         }
     }
 
+    private final Runnable onMetadataChanged = () -> {
+        if (visible && refreshGuideProgramme != null) refreshGuideProgramme.run();
+        if (tab == WATCH && !playlistMode) queueMetadataRefresh();
+    };
+
+    boolean playbackMenu() { return false; }
+
     @Override public void onCreate(Bundle state) {
         store = new Store(this);
-        Ui.applyTheme(this, store.theme());
+        Ui.applyTheme(this, store.theme(), playbackMenu());
         super.onCreate(state);
         television = getPackageManager().hasSystemFeature(PackageManager.FEATURE_LEANBACK);
-        Diagnostics.log(this, "app_start", "version=" + appVersion() + " android_api=" + Build.VERSION.SDK_INT);
+        if (!playbackMenu()) Diagnostics.log(this, "app_start", "version=" + appVersion() + " android_api=" + Build.VERSION.SDK_INT);
         timeOrder = Airing.Sort.values()[Math.max(0, Math.min(2, store.airingTimeOrder()))];
         ratingSource = store.airingRatingSource() == Airing.Sort.KINOPOISK.ordinal() ? Airing.Sort.KINOPOISK : Airing.Sort.IMDB;
         guideRefresh = store.guideRefresh();
         posters = new Posters(this);
         channelLogos = Posters.channelLogos(this);
-        filmCatalog = new FilmCatalog(this, () -> {
-            if (visible && refreshGuideProgramme != null) refreshGuideProgramme.run();
-            if (tab == WATCH && !playlistMode) queueMetadataRefresh();
-        });
+        filmCatalog = FilmCatalog.acquire(this, onMetadataChanged);
+        savedSource = store.source();
+        if (playbackMenu()) {
+            tab = LIVE;
+            if (savedSource != null && savedSource.id.equals(getIntent().getStringExtra("source_id"))) {
+                liveGroup = getIntent().getStringExtra("channel_group");
+                liveChannel = getIntent().getStringExtra("channel_key");
+            }
+        }
         if (state != null) {
             tab = state.getInt("tab");
             watchFilter = state.getInt("filter");
@@ -180,7 +195,7 @@ public final class MainActivity extends Activity {
             liveChannel = state.getString("liveChannel");
         }
         FrameLayout root = new FrameLayout(this);
-        root.setBackgroundColor(color(this, BG));
+        if (!playbackMenu()) root.setBackgroundColor(color(this, BG));
         shell = row(this);
         shell.setLayoutDirection(View.LAYOUT_DIRECTION_LTR);
         root.addView(shell, new FrameLayout.LayoutParams(MATCH, MATCH));
@@ -215,7 +230,7 @@ public final class MainActivity extends Activity {
         page.addView(guideList, new LinearLayout.LayoutParams(MATCH, 0, 1));
         liveBrowser = new LiveBrowser(this, channelLogos, this::selectLiveGroup,
                 channel -> liveChannel = LiveBrowser.channelKey(channel),
-                this::play, this::showGuideProgramme, () -> startGuide(true), false);
+                this::play, this::showGuideProgramme, () -> startGuide(true), playbackMenu());
         View browser = liveBrowser.view();
         browser.setVisibility(View.GONE);
         page.addView(browser, new LinearLayout.LayoutParams(MATCH, 0, 1));
@@ -241,11 +256,19 @@ public final class MainActivity extends Activity {
         Ui.updateSystemBars(this);
         renderBar();
         renderNav();
-        savedSource = store.source();
-        if (savedSource != null) restoreCatalog(savedSource);
+        if (savedSource != null && !syncCatalog()) restoreCatalog(savedSource);
         handler.postDelayed(airingTicker, DISPLAY_REFRESH);
+        if (!playbackMenu() && state == null && !canWriteDownloads()
+                && !getPreferences(MODE_PRIVATE).getBoolean("downloads_permission_requested", false)) {
+            getPreferences(MODE_PRIVATE).edit().putBoolean("downloads_permission_requested", true).apply();
+            askDownloadsPermission();
+        }
         render(false);
-        if (television && !searching) nav.post(() -> {
+        if ((television || remoteLayout) && !searching) nav.post(() -> {
+            if (playbackMenu() && liveBrowser.view().isShown()) {
+                liveBrowser.focusCurrentChannel();
+                return;
+            }
             View active = nav.findViewWithTag("tab-" + tab);
             if (active != null) active.requestFocus();
         });
@@ -263,6 +286,7 @@ public final class MainActivity extends Activity {
                 || !getPackageManager().hasSystemFeature(PackageManager.FEATURE_TOUCHSCREEN);
         compactNav = remoteLayout || television || width < 600
                 || configuration.smallestScreenWidthDp > 0 && configuration.smallestScreenWidthDp < 600;
+        if (playbackMenu() && television && width >= 600) compactNav = false;
         int navWidth = compactNav ? 56 : 132;
         nav.setLayoutParams(new LinearLayout.LayoutParams(dp(this, navWidth), MATCH));
         int usableWidth = width - navWidth;
@@ -307,12 +331,12 @@ public final class MainActivity extends Activity {
     @Override protected void onResume() {
         super.onResume();
         visible = true;
+        guideRefresh = store.guideRefresh();
+        boolean changed = syncCatalog();
         updateAiring();
-        if (catalog != null) {
-            autoRefresh();
-            if (guideRefreshDue()) startGuide(true);
-            else if (showingGuide()) render(true);
-        }
+        if (catalog != null) autoRefresh();
+        if (!playbackMenu() && guideRefreshDue()) startGuide(true);
+        else if (changed || showingGuide()) render(true);
         handler.postDelayed(ticker, DISPLAY_REFRESH);
     }
 
@@ -347,16 +371,48 @@ public final class MainActivity extends Activity {
         guideWorker.shutdownNow();
         posters.close();
         channelLogos.close();
-        filmCatalog.close();
+        filmCatalog.release(onMetadataChanged);
         super.onDestroy();
     }
 
     @Override public void onBackPressed() {
         if (searching) closeSearch();
+        else if (playbackMenu()) finish();
         else if (tab != WATCH) selectTab(WATCH);
         else if (watchFilter != 0) setFilter(0);
         else if (playlistMode) setWatchMode(false);
         else super.onBackPressed();
+    }
+
+    private boolean syncCatalog() {
+        if (catalogWorking) return false;
+        Store.Source active = store.source();
+        Store.Catalog cached = store.cachedCatalog(active);
+        if (active != null && cached == null) return false;
+        boolean changed = cached != catalog;
+        if (changed) {
+            guideGeneration++;
+            guideWorking = false;
+            catalog = cached;
+            savedSource = active;
+            sourceError = "";
+            if (cached != null) indexTitles(cached.playlist);
+            else {
+                movies.clear();
+                series.clear();
+            }
+        }
+        Store.SavedGuide downloaded = store.cachedGuide(cached);
+        if (downloaded != null && (changed || !guideWorking) && guide != downloaded.guide) {
+            guide = downloaded.guide;
+            guideCheckedAt = downloaded.checkedAt;
+            return true;
+        }
+        if (changed) {
+            guide = new Guide();
+            guideCheckedAt = 0;
+        }
+        return changed;
     }
 
     private void restoreCatalog(Store.Source source) {
@@ -370,27 +426,31 @@ public final class MainActivity extends Activity {
         catalogWorker.execute(() -> {
             try {
                 Store.Catalog loaded = operation.load();
-                Store.SavedGuide cached = restore ? store.readGuide(loaded.source) : null;
-                if (cached != null) cached.guide.indexTitles(loaded.playlist.channels);
+                Store.SavedGuide cached = store.readGuide(loaded);
                 runOnUiThread(() -> {
                     if (isDestroyed()) return;
-                    boolean same = savedSource != null && savedSource.id.equals(loaded.source.id);
                     catalogWorking = false;
+                    Store.Source active = store.source();
+                    if (active == null || !active.file.equals(loaded.source.file)) {
+                        syncCatalog();
+                        updateAiring();
+                        render(true);
+                        return;
+                    }
+                    boolean same = savedSource != null && savedSource.id.equals(loaded.source.id);
+                    guideGeneration++;
+                    guideWorking = false;
                     catalog = loaded;
                     savedSource = loaded.source;
                     sourceError = "";
                     indexTitles(loaded.playlist);
                     Diagnostics.log(this, "playlist_ready", "channels=" + loaded.playlist.channels.size() + " restored=" + restore);
-                    if (cached != null) {
-                        guide = cached.guide;
-                        guideCheckedAt = cached.checkedAt;
-                    } else if (!same) {
-                        guide = new Guide();
-                        guideCheckedAt = 0;
-                    }
+                    Store.SavedGuide latest = store.cachedGuide(loaded);
+                    guide = latest == null ? cached.guide : latest.guide;
+                    guideCheckedAt = latest == null ? cached.checkedAt : latest.checkedAt;
                     updateAiring();
                     render(refresh || restore);
-                    if ((!restore && !same) || (visible && guideRefreshDue())) startGuide(true);
+                    if ((!restore && !same) || (visible && !playbackMenu() && guideRefreshDue())) startGuide(true);
                     if (restore && visible) autoRefresh();
                 });
             } catch (IOException | SecurityException error) {
@@ -424,7 +484,7 @@ public final class MainActivity extends Activity {
 
     private void autoRefresh() {
         long now = System.currentTimeMillis();
-        if (savedSource != null && savedSource.isRemote() && !catalogWorking
+        if (!playbackMenu() && savedSource != null && savedSource.isRemote() && !catalogWorking
                 && savedSource.updatedAt + PLAYLIST_AGE <= now && lastAutomaticRefresh + PLAYLIST_RETRY_AGE <= now) {
             lastAutomaticRefresh = now;
             fetchPlaylist(savedSource.address, true);
@@ -481,7 +541,10 @@ public final class MainActivity extends Activity {
     }
 
     private void selectTab(int next) {
-        if (next == tab && !searching) return;
+        if (next == tab && !searching) {
+            if (playbackMenu() && tab == LIVE && liveBrowser.view().isShown()) liveBrowser.focusCurrentChannel();
+            return;
+        }
         hideKeyboard();
         boolean restoreNavFocus = nav.hasFocus() && !nav.isInTouchMode();
         tab = next;
@@ -529,12 +592,16 @@ public final class MainActivity extends Activity {
             toolbar.addView(searchField, new LinearLayout.LayoutParams(0, dp(this, 44), 1));
             return;
         }
-        ImageView logo = new ImageView(this);
-        logo.setImageResource(ru.mehanik88.efir.R.drawable.ic_launcher);
-        logo.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
-        toolbar.addView(logo, dp(this, 37), dp(this, 37));
+        if (playbackMenu()) {
+            toolbar.addView(iconButton("back", "Вернуться к видео", this::finish), dp(this, 44), dp(this, 44));
+        } else {
+            ImageView logo = new ImageView(this);
+            logo.setImageResource(R.drawable.ic_launcher);
+            logo.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+            toolbar.addView(logo, dp(this, 37), dp(this, 37));
+        }
         gap(toolbar, 8);
-        TextView wordmark = text(this, "Эфир", 23, WHITE, 700);
+        TextView wordmark = text(this, playbackMenu() ? TAB_NAMES[tab] : "Эфир", 23, WHITE, 700);
         toolbar.addView(wordmark, new LinearLayout.LayoutParams(0, WRAP, 1));
         if (tab != SOURCES) {
             toolbar.addView(iconButton("search", "Поиск", this::openSearch), dp(this, 46), dp(this, 46));
@@ -546,18 +613,20 @@ public final class MainActivity extends Activity {
     private void renderNav() {
         boolean restoreFocus = nav.hasFocus() && !nav.isInTouchMode();
         nav.removeAllViews();
+        applyPanelOpacity(nav);
         int inset = compactNav && !remoteLayout ? 4 : 8;
         padding(nav, inset, 16, inset, 6);
         for (int i = 0; i < TAB_NAMES.length; i++) {
             int section = i;
             if (i > 0) gap(nav, 8);
             View button = sectionButton(this, section, tab, compactNav, !remoteLayout, () -> selectTab(section));
+            applyPanelOpacity(button);
             nav.addView(button, MATCH, dp(this, compactNav ? 48 : 66));
             if (i == tab && restoreFocus) button.requestFocus();
         }
     }
 
-    static View sectionButton(Context context, int section, int activeSection, boolean compact, boolean tooltip, Runnable action) {
+    private static View sectionButton(Context context, int section, int activeSection, boolean compact, boolean tooltip, Runnable action) {
         LinearLayout button = column(context);
         button.setGravity(Gravity.CENTER);
         boolean selected = section == activeSection;
@@ -597,7 +666,12 @@ public final class MainActivity extends Activity {
         if (searchField != null) getSystemService(InputMethodManager.class).hideSoftInputFromWindow(searchField.getWindowToken(), 0);
     }
 
+    private void applyPanelOpacity(View view) {
+        if (playbackMenu()) view.getBackground().mutate().setAlpha(Math.round(255 * (100 - store.playbackTransparency()) / 100f));
+    }
+
     private void render(boolean preservePosition) {
+        if (playbackMenu()) liveBrowser.setPanelTransparency(store.playbackTransparency());
         boolean browser = showLivePanes && tab == LIVE && catalog != null && !catalog.playlist.channels.isEmpty();
         boolean cards = !browser && catalog != null && showingGuide();
         liveBrowser.view().setVisibility(browser ? View.VISIBLE : View.GONE);
@@ -903,6 +977,7 @@ public final class MainActivity extends Activity {
     private LinearLayout guideCard(int radius) {
         LinearLayout card = row(this);
         card.setBackground(background(this, PANEL, radius, BORDER));
+        applyPanelOpacity(card);
         RecyclerView.LayoutParams params = new RecyclerView.LayoutParams(MATCH, WRAP);
         params.setMargins(dp(this, 5), 0, dp(this, 5), dp(this, 10));
         card.setLayoutParams(params);
@@ -1251,6 +1326,7 @@ public final class MainActivity extends Activity {
     private void hero(Show show) {
         FrameLayout card = new FrameLayout(this);
         card.setBackground(background(this, PANEL, 23, 0));
+        applyPanelOpacity(card);
         card.setClipToOutline(true);
         Playlist.Kind kind = show == null ? Playlist.Kind.MOVIE : show.lead.kind;
         card.addView(new Ui.Artwork(this, true, kind, MINT), new FrameLayout.LayoutParams(MATCH, MATCH));
@@ -1388,7 +1464,7 @@ public final class MainActivity extends Activity {
         for (int i = 0; liveChannel != null && i < channels.size(); i++) {
             if (liveChannel.equals(LiveBrowser.channelKey(channels.get(i)))) { selection = i; break; }
         }
-        liveBrowser.show(liveGroups, groupIndex, channels, selection, guide, now, guideWorking, !remoteLayout);
+        liveBrowser.show(liveGroups, groupIndex, channels, selection, guide, now, guideWorking, !remoteLayout && !playbackMenu());
     }
 
     private void showLiveGroups(int selected) {
@@ -1445,6 +1521,7 @@ public final class MainActivity extends Activity {
     private void liveStatus(int channelCount, int covered) {
         LinearLayout banner = row(this);
         banner.setBackground(background(this, PANEL, 15, BORDER));
+        applyPanelOpacity(banner);
         padding(banner, 12, 10, 7, 10);
         if (guideWorking) {
             ProgressBar spinner = new ProgressBar(this);
@@ -1676,7 +1753,7 @@ public final class MainActivity extends Activity {
                 this::showPlaybackTransparency), MATCH, dp(this, 46));
         gap(content, 22);
         panelTitle("IMDb и диагностика", "file");
-        content.addView(action("Сохранить журнал диагностики", "file", false, this::chooseDiagnosticsFile), MATCH, dp(this, 46));
+        content.addView(action("Обновить журнал в «Загрузках»", "file", false, this::saveDiagnosticsFile), MATCH, dp(this, 46));
         gap(content, 22);
         panelTitle("Оформление", "theme");
         int selected = Math.max(0, java.util.Arrays.asList(THEME_KEYS).indexOf(store.theme()));
@@ -1704,19 +1781,43 @@ public final class MainActivity extends Activity {
         AlertDialog dialog = new AlertDialog.Builder(this).setTitle("Прозрачность поверх видео").setView(body)
                 .setPositiveButton("Сохранить", (window, button) -> {
                     store.setPlaybackTransparency(slider.getProgress());
+                    renderNav();
                     render(true);
+                    if (playbackMenu()) guideCards.notifyDataSetChanged();
                 }).setNegativeButton("Отмена", null).create();
         dialog.setOnShowListener(window -> slider.requestFocus());
         dialog.show();
     }
 
-    private void chooseDiagnosticsFile() {
-        Intent picker = new Intent(Intent.ACTION_CREATE_DOCUMENT).setType("text/plain").addCategory(Intent.CATEGORY_OPENABLE)
-                .putExtra(Intent.EXTRA_TITLE, "Efir-diagnostics-" + System.currentTimeMillis() + ".txt");
-        try { startActivityForResult(picker, DIAGNOSTICS_PICKER); }
-        catch (android.content.ActivityNotFoundException ignored) {
-            Toast.makeText(this, "На устройстве нет приложения для сохранения файлов.", Toast.LENGTH_LONG).show();
-        }
+    private boolean canWriteDownloads() {
+        return Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
+                || checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED;
+    }
+
+    private void askDownloadsPermission() {
+        requestPermissions(new String[]{Manifest.permission.WRITE_EXTERNAL_STORAGE}, DIAGNOSTICS_PERMISSION);
+    }
+
+    private void saveDiagnosticsFile() {
+        if (!canWriteDownloads()) askDownloadsPermission();
+        else writeDiagnosticsFile(true);
+    }
+
+    private void writeDiagnosticsFile(boolean notify) {
+        Diagnostics.exportToDownloads(this, success -> runOnUiThread(() -> {
+            if (!isDestroyed() && (notify || !success)) {
+                Toast.makeText(this, success ? "Журнал сохранён в «Загрузки»" : "Не удалось записать журнал в «Загрузки»",
+                        Toast.LENGTH_SHORT).show();
+            }
+        }));
+    }
+
+    @Override public void onRequestPermissionsResult(int code, String[] permissions, int[] results) {
+        super.onRequestPermissionsResult(code, permissions, results);
+        if (code != DIAGNOSTICS_PERMISSION) return;
+        if (canWriteDownloads()) writeDiagnosticsFile(false);
+        else Toast.makeText(this, "Для записи в «Загрузки» разрешите доступ к файлам в настройках приложения.",
+                Toast.LENGTH_LONG).show();
     }
 
     private void showGuideRefresh() {
@@ -1745,6 +1846,7 @@ public final class MainActivity extends Activity {
     private LinearLayout panel() {
         LinearLayout panel = column(this);
         panel.setBackground(background(this, PANEL, 17, BORDER));
+        applyPanelOpacity(panel);
         padding(panel, 15, 15, 15, 15);
         return panel;
     }
@@ -1820,23 +1922,6 @@ public final class MainActivity extends Activity {
 
     @Override protected void onActivityResult(int requestCode, int resultCode, Intent result) {
         super.onActivityResult(requestCode, resultCode, result);
-        if (requestCode == PLAYER) {
-            if (resultCode == RESULT_OK && result != null) {
-                int section = result.getIntExtra(PlayerActivity.SECTION_RESULT, -1);
-                if (section == WATCH) setWatchMode(false);
-                if (section == WATCH || section == SOURCES) selectTab(section);
-            }
-            return;
-        }
-        if (requestCode == DIAGNOSTICS_PICKER) {
-            if (resultCode == RESULT_OK && result != null && result.getData() != null) {
-                Diagnostics.export(this, result.getData(), success -> runOnUiThread(() -> {
-                    if (!isDestroyed()) Toast.makeText(this, success ? "Журнал сохранён" : "Не удалось сохранить журнал",
-                            Toast.LENGTH_SHORT).show();
-                }));
-            }
-            return;
-        }
         if (requestCode != FILE_PICKER || resultCode != RESULT_OK || result == null || result.getData() == null || catalogWorking) return;
         Uri uri = result.getData();
         Store.Source previous = savedSource;
@@ -1915,7 +2000,12 @@ public final class MainActivity extends Activity {
             PlayerActivity.putChannelInfo(player, entry, guide);
             if (catalog != null) player.putExtra("source_id", catalog.source.id);
         }
-        startActivityForResult(player, PLAYER);
+        if (playbackMenu()) {
+            setResult(RESULT_OK, player);
+            finish();
+        } else {
+            startActivity(player);
+        }
     }
 
     private void empty(String kind, String title, String detail, String action, Runnable listener) {
