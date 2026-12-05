@@ -2,6 +2,7 @@ package ru.mehanik88.efir;
 
 import android.content.Context;
 import android.view.Gravity;
+import android.view.KeyEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.AdapterView;
@@ -92,6 +93,20 @@ final class LiveBrowser {
         addList(channels, channelRows, position -> {
             previewChannel(position, selectChannel);
             if (playOnTouch || !channelRows.list.isInTouchMode()) play.accept(channelRows.getItem(position));
+        });
+        channelRows.list.setOnKeyListener((view, keyCode, event) -> {
+            int count = channelRows.getCount();
+            if (event.getAction() != KeyEvent.ACTION_DOWN || count < 2) return false;
+            int position = channelRows.list.getSelectedItemPosition();
+            if (keyCode == KeyEvent.KEYCODE_DPAD_DOWN && position == count - 1) {
+                channelRows.list.setSelection(0);
+                return true;
+            }
+            if (keyCode == KeyEvent.KEYCODE_DPAD_UP && position == 0) {
+                channelRows.list.setSelection(count - 1);
+                return true;
+            }
+            return false;
         });
         channelRows.list.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
             @Override public void onItemSelected(AdapterView<?> parent, View view, int position, long id) {
