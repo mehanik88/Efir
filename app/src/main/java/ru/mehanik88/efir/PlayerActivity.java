@@ -51,6 +51,7 @@ import static ru.mehanik88.efir.Ui.*;
 
 @OptIn(markerClass = UnstableApi.class)
 public final class PlayerActivity extends Activity {
+    static final String SECTION_RESULT = "section";
     private static final String[] SCALE_NAMES = {"По размеру экрана", "Заполнить с обрезкой", "Растянуть"};
     private static final int[] SCALE_MODES = {AspectRatioFrameLayout.RESIZE_MODE_FIT,
             AspectRatioFrameLayout.RESIZE_MODE_ZOOM, AspectRatioFrameLayout.RESIZE_MODE_FILL};
@@ -628,23 +629,39 @@ public final class PlayerActivity extends Activity {
         surface.hideController();
         layout.setDescendantFocusability(ViewGroup.FOCUS_BLOCK_DESCENDANTS);
         layout.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
-        channelOverlay = column(this);
+        channelOverlay = row(this);
+        channelOverlay.setLayoutDirection(View.LAYOUT_DIRECTION_LTR);
         channelOverlay.setClickable(true);
+        LinearLayout navigation = column(this);
+        navigation.setBackgroundColor(color(this, NAV));
+        padding(navigation, 6, 12, 6, 8);
+        boolean compact = getResources().getConfiguration().screenWidthDp < 600;
+        navigation.addView(MainActivity.sectionButton(this, MainActivity.WATCH, MainActivity.LIVE, compact, false,
+                () -> openMainSection(MainActivity.WATCH)), MATCH, dp(this, compact ? 48 : 66));
+        gap(navigation, 8);
+        navigation.addView(MainActivity.sectionButton(this, MainActivity.LIVE, MainActivity.LIVE, compact, false,
+                () -> browser.focusCurrentChannel()), MATCH, dp(this, compact ? 48 : 66));
+        gap(navigation, 8);
+        navigation.addView(MainActivity.sectionButton(this, MainActivity.SOURCES, MainActivity.LIVE, compact, false,
+                () -> openMainSection(MainActivity.SOURCES)), MATCH, dp(this, compact ? 48 : 66));
+        channelOverlay.addView(navigation, dp(this, compact ? 60 : 124), MATCH);
+        LinearLayout panel = column(this);
+        channelOverlay.addView(panel, new LinearLayout.LayoutParams(0, MATCH, 1));
         LinearLayout top = row(this);
         padding(top, 12, 4, 12, 4);
         top.addView(iconButton("back", "Вернуться к видео", this::closeChannels), dp(this, 44), dp(this, 44));
         TextView heading = text(this, "Сейчас", 19, WHITE, 700);
         heading.setGravity(Gravity.CENTER_VERTICAL);
         top.addView(heading, new LinearLayout.LayoutParams(0, dp(this, 44), 1));
-        channelOverlay.addView(top, MATCH, WRAP);
+        panel.addView(top, MATCH, WRAP);
         browser = new LiveBrowser(this, channelLogos, group -> {
             browserGroup = group;
             renderChannels(false);
-        }, channel -> switchChannel(channel, false), channel -> switchChannel(channel, false),
+        }, channel -> { }, channel -> switchChannel(channel, false),
                 (channel, programme) -> new AlertDialog.Builder(this).setTitle(programme.title)
-                        .setMessage(programme.info.description).setPositiveButton("Закрыть", null).show(), null);
+                        .setMessage(programme.info.description).setPositiveButton("Закрыть", null).show(), null, true);
         browser.setPanelTransparency(store.playbackTransparency());
-        channelOverlay.addView(browser.view(), new LinearLayout.LayoutParams(MATCH, 0, 1));
+        panel.addView(browser.view(), new LinearLayout.LayoutParams(MATCH, 0, 1));
         root.addView(channelOverlay, MATCH, MATCH);
         updateOverlay();
         renderChannels(true);
@@ -666,8 +683,13 @@ public final class PlayerActivity extends Activity {
         }
         int current = channelIndex(channels);
         int selected = current < 0 && !channels.isEmpty() ? 0 : current;
-        browser.show(groups, groupIndex, channels, selected, guide, System.currentTimeMillis(), false);
+        browser.show(groups, groupIndex, channels, selected, guide, System.currentTimeMillis(), false, false);
         if (focus) browser.focusChannel(selected);
+    }
+
+    private void openMainSection(int section) {
+        setResult(RESULT_OK, new Intent().putExtra(SECTION_RESULT, section));
+        finish();
     }
 
     private void closeChannels() {

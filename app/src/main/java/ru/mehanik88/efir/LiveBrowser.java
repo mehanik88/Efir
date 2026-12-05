@@ -4,6 +4,7 @@ import android.content.Context;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
+import android.widget.AdapterView;
 import android.widget.BaseAdapter;
 import android.widget.LinearLayout;
 import android.widget.ListView;
@@ -14,8 +15,9 @@ import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.function.Consumer;
 import java.util.function.BiConsumer;
+import java.util.function.Consumer;
+import java.util.function.IntConsumer;
 
 import static ru.mehanik88.efir.Ui.*;
 
@@ -59,9 +61,11 @@ final class LiveBrowser {
     private Guide guide = new Guide();
     private long now;
     private Playlist.Entry selected;
+    private boolean loading, showPlayButton;
 
     LiveBrowser(Context context, Posters channelLogos, Consumer<String> selectGroup, Consumer<Playlist.Entry> selectChannel,
-                Consumer<Playlist.Entry> play, BiConsumer<Playlist.Entry, Guide.Programme> showProgramme, Runnable refreshGuide) {
+                Consumer<Playlist.Entry> play, BiConsumer<Playlist.Entry, Guide.Programme> showProgramme,
+                Runnable refreshGuide, boolean playOnTouch) {
         this.context = context;
         this.channelLogos = channelLogos;
         root = row(context);
@@ -81,11 +85,23 @@ final class LiveBrowser {
 
         LinearLayout groups = pane(22);
         heading(groups, "Группы");
-        addList(groups, groupRows, group -> selectGroup.accept(group.key));
+        addList(groups, groupRows, position -> selectGroup.accept(groupRows.getItem(position).key));
         gap(root, 8);
         LinearLayout channels = pane(30);
         heading(channels, "Каналы");
-        addList(channels, channelRows, selectChannel);
+        addList(channels, channelRows, position -> {
+            previewChannel(position, selectChannel);
+            if (playOnTouch || !channelRows.list.isInTouchMode()) play.accept(channelRows.getItem(position));
+        });
+        channelRows.list.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
+            @Override public void onItemSelected(AdapterView<?> parent, View view, int position, long id) {
+                if (parent.hasFocus() && !parent.isInTouchMode() && position >= 0 && position < channelRows.getCount()) {
+                    previewChannel(position, selectChannel);
+                }
+            }
+
+            @Override public void onNothingSelected(AdapterView<?> parent) { }
+        });
         gap(root, 8);
         LinearLayout schedule = pane(48);
         LinearLayout top = row(context);
@@ -112,8 +128,10 @@ final class LiveBrowser {
         guideStatus = text(context, "", 13, SECONDARY, 400);
         padding(guideStatus, 12, 8, 12, 12);
         schedule.addView(guideStatus, MATCH, WRAP);
-        addList(schedule, programmeRows, programme -> {
-            if (selected != null) showProgramme.accept(selected, programme);
+        addList(schedule, programmeRows, position -> {
+            if (selected == null) return;
+            if (programmeRows.list.isInTouchMode()) showProgramme.accept(selected, programmeRows.getItem(position));
+            else play.accept(selected);
         });
     }
 
@@ -122,6 +140,10 @@ final class LiveBrowser {
     void focusChannel(int index) {
         channelRows.list.requestFocus();
         if (index >= 0) channelRows.list.setSelection(index);
+    }
+
+    void focusCurrentChannel() {
+        focusChannel(channelRows.selected);
     }
 
     void setPanelTransparency(int percent) {
@@ -133,31 +155,48 @@ final class LiveBrowser {
     }
 
     void show(List<Group> groups, int groupIndex, List<Playlist.Entry> channels, int channelIndex, Guide guide,
-              long now, boolean loading) {
+              long now, boolean loading, boolean showPlayButton) {
         this.guide = guide;
         this.now = now;
+        this.loading = loading;
+        this.showPlayButton = showPlayButton;
         Playlist.Entry next = channelIndex < 0 ? null : channels.get(channelIndex);
         boolean changed = next != selected;
         selected = next;
         groupRows.set(groups, groupIndex, false);
         channelRows.set(channels, channelIndex, true);
+        if (channelIndex >= 0 && (changed || channelIndex < channelRows.list.getFirstVisiblePosition()
+                || channelIndex > channelRows.list.getLastVisiblePosition())) channelRows.list.setSelection(channelIndex);
+        updateSchedule(changed);
+        if (refresh != null) {
+            refresh.setEnabled(!loading);
+            refresh.setAlpha(loading ? .45f : 1f);
+        }
+    }
+
+    private void previewChannel(int position, Consumer<Playlist.Entry> selectionChanged) {
+        Playlist.Entry channel = channelRows.getItem(position);
+        if (selected != channel) {
+            selected = channel;
+            now = System.currentTimeMillis();
+            channelRows.highlight(position);
+            updateSchedule(true);
+        }
+        selectionChanged.accept(channel);
+    }
+
+    private void updateSchedule(boolean channelChanged) {
         List<Guide.Programme> upcoming = new ArrayList<>();
         if (selected != null) {
             for (Guide.Programme programme : guide.schedule(selected)) if (programme.end > now) upcoming.add(programme);
         }
         programmeRows.set(upcoming, -1, true);
-        if (changed) programmeRows.list.setSelection(0);
-        if (channelIndex >= 0 && (channelIndex < channelRows.list.getFirstVisiblePosition()
-                || channelIndex > channelRows.list.getLastVisiblePosition())) channelRows.list.setSelection(channelIndex);
+        if (channelChanged && !upcoming.isEmpty()) programmeRows.list.setSelection(0);
         channelTitle.setText(selected == null ? "Выберите канал" : selected.title);
         selectedLogo.setVisibility(selected == null ? View.GONE : View.VISIBLE);
         if (selected == null) selectedLogo.bind("", "", "");
         else selectedLogo.bind(selected.title, guide.logo(selected), selected.logo);
-        watch.setVisibility(selected == null ? View.GONE : View.VISIBLE);
-        if (refresh != null) {
-            refresh.setEnabled(!loading);
-            refresh.setAlpha(loading ? .45f : 1f);
-        }
+        watch.setVisibility(selected != null && showPlayButton ? View.VISIBLE : View.GONE);
         guideStatus.setVisibility(upcoming.isEmpty() ? View.VISIBLE : View.GONE);
         guideStatus.setText(loading ? "Ищем программу передач…" : selected == null ? "В этой подборке нет каналов"
                 : "Расписание для канала пока недоступно");
@@ -177,13 +216,14 @@ final class LiveBrowser {
         pane.addView(heading, MATCH, dp(context, 45));
     }
 
-    private <T> void addList(LinearLayout pane, Rows<T> adapter, Consumer<T> select) {
+    private <T> void addList(LinearLayout pane, Rows<T> adapter, IntConsumer select) {
         ListView list = new ListView(context);
         list.setDivider(null);
         list.setDividerHeight(dp(context, 3));
+        list.setItemsCanFocus(false);
         list.setSelector(background(context, android.graphics.Color.TRANSPARENT, 9, MINT));
         list.setDrawSelectorOnTop(true);
-        list.setOnItemClickListener((parent, view, position, id) -> select.accept(adapter.getItem(position)));
+        list.setOnItemClickListener((parent, view, position, id) -> select.accept(position));
         list.setAdapter(adapter);
         adapter.list = list;
         pane.addView(list, new LinearLayout.LayoutParams(MATCH, 0, 1));
@@ -222,6 +262,24 @@ final class LiveBrowser {
             this.items = next;
             this.selected = selected;
             notifyDataSetChanged();
+        }
+
+        void highlight(int position) {
+            int previous = selected;
+            selected = position;
+            updateHighlight(previous);
+            updateHighlight(selected);
+        }
+
+        private void updateHighlight(int position) {
+            int visible = position - list.getFirstVisiblePosition();
+            if (visible >= 0 && visible < list.getChildCount()) {
+                list.getChildAt(visible).setBackground(rowBackground(position));
+            }
+        }
+
+        private android.graphics.drawable.Drawable rowBackground(int position) {
+            return position == selected ? background(context, MINT_PANEL, 9, BORDER) : null;
         }
 
         @Override public int getCount() { return items.size(); }
@@ -263,7 +321,7 @@ final class LiveBrowser {
             String sub = detail.apply(item);
             lines.body.setText(sub);
             lines.body.setVisibility(sub.isEmpty() ? View.GONE : View.VISIBLE);
-            lines.root.setBackground(position == selected ? background(context, MINT_PANEL, 9, BORDER) : null);
+            lines.root.setBackground(rowBackground(position));
             return lines.root;
         }
     }

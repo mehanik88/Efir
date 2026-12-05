@@ -2,6 +2,7 @@ package ru.mehanik88.efir;
 
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.content.Context;
 import android.content.Intent;
 import android.content.res.ColorStateList;
 import android.content.pm.PackageManager;
@@ -67,8 +68,8 @@ import ru.mehanik88.efir.FilmCatalog.RatingState;
 import static ru.mehanik88.efir.Ui.*;
 
 public final class MainActivity extends Activity {
-    private static final int WATCH = 0, LIVE = 1, SOURCES = 2;
-    private static final int FILE_PICKER = 40, DIAGNOSTICS_PICKER = 41;
+    static final int WATCH = 0, LIVE = 1, SOURCES = 2;
+    private static final int FILE_PICKER = 40, DIAGNOSTICS_PICKER = 41, PLAYER = 42;
     private static final int PAGE_SIZE = 30;
     private static final long PLAYLIST_RETRY_AGE = 4 * 3_600_000L;
     private static final long PLAYLIST_AGE = 12 * 3_600_000L;
@@ -212,10 +213,9 @@ public final class MainActivity extends Activity {
             }
         });
         page.addView(guideList, new LinearLayout.LayoutParams(MATCH, 0, 1));
-        liveBrowser = new LiveBrowser(this, channelLogos, this::selectLiveGroup, channel -> {
-            liveChannel = LiveBrowser.channelKey(channel);
-            render(true);
-        }, this::play, this::showGuideProgramme, () -> startGuide(true));
+        liveBrowser = new LiveBrowser(this, channelLogos, this::selectLiveGroup,
+                channel -> liveChannel = LiveBrowser.channelKey(channel),
+                this::play, this::showGuideProgramme, () -> startGuide(true), false);
         View browser = liveBrowser.view();
         browser.setVisibility(View.GONE);
         page.addView(browser, new LinearLayout.LayoutParams(MATCH, 0, 1));
@@ -549,25 +549,31 @@ public final class MainActivity extends Activity {
         int inset = compactNav && !remoteLayout ? 4 : 8;
         padding(nav, inset, 16, inset, 6);
         for (int i = 0; i < TAB_NAMES.length; i++) {
-            int selected = i;
+            int section = i;
             if (i > 0) gap(nav, 8);
-            LinearLayout button = column(this);
-            button.setGravity(Gravity.CENTER);
-            int color = i == tab ? MINT : SECONDARY;
-            button.addView(new Ui.Icon(this, TAB_ICONS[i], color, 21), dp(this, 25), dp(this, 24));
-            if (compactNav) {
-                button.setContentDescription(TAB_NAMES[i]);
-                if (!remoteLayout) button.setTooltipText(TAB_NAMES[i]);
-            } else {
-                gap(button, 4);
-                button.addView(text(this, TAB_NAMES[i], 13, color, 500), WRAP, WRAP);
-            }
-            click(button, i == tab ? MINT_PANEL : NAV, 17, 0, () -> selectTab(selected));
-            button.setSelected(i == tab);
-            button.setTag("tab-" + i);
+            View button = sectionButton(this, section, tab, compactNav, !remoteLayout, () -> selectTab(section));
             nav.addView(button, MATCH, dp(this, compactNav ? 48 : 66));
             if (i == tab && restoreFocus) button.requestFocus();
         }
+    }
+
+    static View sectionButton(Context context, int section, int activeSection, boolean compact, boolean tooltip, Runnable action) {
+        LinearLayout button = column(context);
+        button.setGravity(Gravity.CENTER);
+        boolean selected = section == activeSection;
+        int tint = selected ? MINT : SECONDARY;
+        button.addView(new Ui.Icon(context, TAB_ICONS[section], tint, 21), dp(context, 25), dp(context, 24));
+        if (compact) {
+            button.setContentDescription(TAB_NAMES[section]);
+            if (tooltip) button.setTooltipText(TAB_NAMES[section]);
+        } else {
+            gap(button, 4);
+            button.addView(text(context, TAB_NAMES[section], 13, tint, 500), WRAP, WRAP);
+        }
+        click(button, selected ? MINT_PANEL : NAV, 17, 0, action);
+        button.setSelected(selected);
+        button.setTag("tab-" + section);
+        return button;
     }
 
     private void openSearch() {
@@ -1382,7 +1388,7 @@ public final class MainActivity extends Activity {
         for (int i = 0; liveChannel != null && i < channels.size(); i++) {
             if (liveChannel.equals(LiveBrowser.channelKey(channels.get(i)))) { selection = i; break; }
         }
-        liveBrowser.show(liveGroups, groupIndex, channels, selection, guide, now, guideWorking);
+        liveBrowser.show(liveGroups, groupIndex, channels, selection, guide, now, guideWorking, !remoteLayout);
     }
 
     private void showLiveGroups(int selected) {
@@ -1531,7 +1537,10 @@ public final class MainActivity extends Activity {
         AlertDialog.Builder builder = new AlertDialog.Builder(this).setCustomTitle(channelHeading)
                 .setPositiveButton("Смотреть канал", (dialog, button) -> play(channel)).setNegativeButton("Закрыть", null);
         if (rows.isEmpty()) builder.setMessage(guideWorking ? "Ищем программу передач…" : "Для этого канала расписание пока не найдено.");
-        else builder.setItems(rows.toArray(new String[0]), (dialog, which) -> showGuideProgramme(channel, upcoming.get(which)));
+        else builder.setItems(rows.toArray(new String[0]), (dialog, which) -> {
+            if (((AlertDialog) dialog).getListView().isInTouchMode()) showGuideProgramme(channel, upcoming.get(which));
+            else play(channel);
+        });
         builder.show();
     }
 
@@ -1811,6 +1820,14 @@ public final class MainActivity extends Activity {
 
     @Override protected void onActivityResult(int requestCode, int resultCode, Intent result) {
         super.onActivityResult(requestCode, resultCode, result);
+        if (requestCode == PLAYER) {
+            if (resultCode == RESULT_OK && result != null) {
+                int section = result.getIntExtra(PlayerActivity.SECTION_RESULT, -1);
+                if (section == WATCH) setWatchMode(false);
+                if (section == WATCH || section == SOURCES) selectTab(section);
+            }
+            return;
+        }
         if (requestCode == DIAGNOSTICS_PICKER) {
             if (resultCode == RESULT_OK && result != null && result.getData() != null) {
                 Diagnostics.export(this, result.getData(), success -> runOnUiThread(() -> {
@@ -1898,7 +1915,7 @@ public final class MainActivity extends Activity {
             PlayerActivity.putChannelInfo(player, entry, guide);
             if (catalog != null) player.putExtra("source_id", catalog.source.id);
         }
-        startActivity(player);
+        startActivityForResult(player, PLAYER);
     }
 
     private void empty(String kind, String title, String detail, String action, Runnable listener) {
