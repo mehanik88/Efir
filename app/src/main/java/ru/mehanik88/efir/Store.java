@@ -141,6 +141,16 @@ final class Store {
         preferences.edit().putString("recent_channels_" + sourceId, new JSONArray(keys).toString()).apply();
     }
 
+    Playlist.Entry lastChannel(Catalog catalog) {
+        List<String> keys = recentChannelKeys(catalog.source.id);
+        if (keys.isEmpty()) return null;
+        String lastKey = keys.get(0);
+        for (Playlist.Entry channel : catalog.playlist.channels) {
+            if (lastKey.equals(LiveBrowser.channelKey(channel))) return channel;
+        }
+        return null;
+    }
+
     List<Playlist.Entry> recentChannels(Catalog catalog) {
         Map<String, Playlist.Entry> byKey = new java.util.HashMap<>();
         for (Playlist.Entry channel : catalog.playlist.channels) byKey.putIfAbsent(LiveBrowser.channelKey(channel), channel);

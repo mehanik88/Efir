@@ -113,6 +113,7 @@ public class MainActivity extends Activity {
     private Store store;
     private FilmCatalog filmCatalog;
     private Store.Catalog catalog;
+    private boolean startupPlaybackPending;
     private Store.Source savedSource;
     private Guide guide = new Guide();
     private List<Show> movies = new ArrayList<>(), series = new ArrayList<>();
@@ -178,6 +179,7 @@ public class MainActivity extends Activity {
         channelLogos = Posters.channelLogos(this);
         filmCatalog = FilmCatalog.acquire(this, onMetadataChanged);
         savedSource = store.source();
+        startupPlaybackPending = state == null && !playbackMenu() && savedSource != null;
         if (playbackMenu()) {
             tab = LIVE;
             if (savedSource != null && savedSource.id.equals(getIntent().getStringExtra("source_id"))) {
@@ -333,6 +335,7 @@ public class MainActivity extends Activity {
         visible = true;
         guideRefresh = store.guideRefresh();
         boolean changed = syncCatalog();
+        playLastChannelOnStartup(catalog);
         updateAiring();
         if (catalog != null) autoRefresh();
         if (!playbackMenu() && guideRefreshDue()) startGuide(true);
@@ -426,6 +429,7 @@ public class MainActivity extends Activity {
         catalogWorker.execute(() -> {
             try {
                 Store.Catalog loaded = operation.load();
+                if (restore) runOnUiThread(() -> playLastChannelOnStartup(loaded));
                 Store.SavedGuide cached = store.readGuide(loaded);
                 runOnUiThread(() -> {
                     if (isDestroyed()) return;
@@ -448,6 +452,7 @@ public class MainActivity extends Activity {
                     Store.SavedGuide latest = store.cachedGuide(loaded);
                     guide = latest == null ? cached.guide : latest.guide;
                     guideCheckedAt = latest == null ? cached.checkedAt : latest.checkedAt;
+                    if (restore) playLastChannelOnStartup(loaded);
                     updateAiring();
                     render(refresh || restore);
                     if ((!restore && !same) || (visible && !playbackMenu() && guideRefreshDue())) startGuide(true);
@@ -541,6 +546,7 @@ public class MainActivity extends Activity {
     }
 
     private void selectTab(int next) {
+        startupPlaybackPending = false;
         if (next == tab && !searching) {
             if (playbackMenu() && tab == LIVE && liveBrowser.view().isShown()) liveBrowser.focusCurrentChannel();
             return;
@@ -646,6 +652,7 @@ public class MainActivity extends Activity {
     }
 
     private void openSearch() {
+        startupPlaybackPending = false;
         searching = true;
         renderBar();
         render(false);
@@ -1993,12 +2000,28 @@ public class MainActivity extends Activity {
                 .setNegativeButton("Закрыть", null).show();
     }
 
+    private void playLastChannelOnStartup(Store.Catalog loaded) {
+        if (!startupPlaybackPending || !visible || loaded == null || isFinishing() || isDestroyed()) return;
+        Store.Source active = store.source();
+        if (active == null || !active.file.equals(loaded.source.file)) return;
+        startupPlaybackPending = false;
+        Playlist.Entry last = store.lastChannel(loaded);
+        if (last != null) play(last, loaded);
+    }
+
     private void play(Playlist.Entry entry) {
+        startupPlaybackPending = false;
+        play(entry, catalog);
+    }
+
+    private void play(Playlist.Entry entry, Store.Catalog active) {
         hideKeyboard();
         Intent player = PlayerActivity.intent(this, entry);
         if (entry.kind == Playlist.Kind.LIVE) {
-            PlayerActivity.putChannelInfo(player, entry, guide);
-            if (catalog != null) player.putExtra("source_id", catalog.source.id);
+            Store.SavedGuide cached = store.cachedGuide(active);
+            if (active == catalog) PlayerActivity.putChannelInfo(player, entry, guide);
+            else if (cached != null) PlayerActivity.putChannelInfo(player, entry, cached.guide);
+            if (active != null) player.putExtra("source_id", active.source.id);
         }
         if (playbackMenu()) {
             setResult(RESULT_OK, player);
