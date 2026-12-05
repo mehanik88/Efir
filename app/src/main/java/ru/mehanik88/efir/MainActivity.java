@@ -989,6 +989,7 @@ public class MainActivity extends Activity {
             super(card);
             summary = row(MainActivity.this);
             click(summary, Color.TRANSPARENT, 18, 0, () -> showBroadcast(entry));
+            playOnRemoteConfirm(summary, () -> MainActivity.this.play(entry.channel));
             padding(summary, 10, 10, 5, 10);
             summary.addView(cover.frame, dp(MainActivity.this, 82), dp(MainActivity.this, 82 * 1.47f));
             gap(summary, 12);
@@ -1030,7 +1031,7 @@ public class MainActivity extends Activity {
             entry = item.broadcast;
             Airing.Info info = entry.info;
             summary.setTag("broadcast-" + entry.rowKey());
-            summary.setContentDescription(info.name + ". " + entry.channel.title + ". Подробнее");
+            summary.setContentDescription(info.name + ". " + entry.channel.title);
             play.setTag("broadcast-play-" + entry.rowKey());
             play.setContentDescription("Смотреть эфир. " + entry.channel.title + ". " + info.name);
             int coverWidth = gridColumns > 1 || narrowContent ? 70 : 82;
@@ -1383,6 +1384,7 @@ public class MainActivity extends Activity {
     private View showCard(Show show) {
         LinearLayout card = column(this);
         click(card, PANEL, 16, BORDER, () -> openShow(show));
+        playOnRemoteConfirm(card, () -> play(show.entries.get(0)));
         card.setClipToOutline(true);
         FrameLayout image = new FrameLayout(this);
         int accent = show.lead.kind == Playlist.Kind.SERIES ? 0xffaeb9fc : MINT;
@@ -1970,6 +1972,15 @@ public class MainActivity extends Activity {
                     render(true);
                 });
             }
+        });
+    }
+
+    private void playOnRemoteConfirm(View card, Runnable play) {
+        card.setOnKeyListener((view, keyCode, event) -> {
+            if (keyCode != KeyEvent.KEYCODE_DPAD_CENTER && keyCode != KeyEvent.KEYCODE_ENTER
+                    && keyCode != KeyEvent.KEYCODE_NUMPAD_ENTER) return false;
+            if (event.getAction() == KeyEvent.ACTION_UP && !event.isCanceled()) play.run();
+            return true;
         });
     }
 
