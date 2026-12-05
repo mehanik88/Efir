@@ -9,15 +9,18 @@ import android.util.AtomicFile;
 
 import org.json.JSONArray;
 import org.json.JSONException;
-import org.json.JSONObject;
 
-import java.io.BufferedInputStream;
-import java.io.ByteArrayOutputStream;
+import java.io.BufferedReader;
+import java.io.BufferedWriter;
 import java.io.File;
 import java.io.FileInputStream;
+import java.io.FileNotFoundException;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.InputStreamReader;
+import java.io.OutputStreamWriter;
+import java.io.Reader;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.LinkedHashSet;
@@ -33,7 +36,6 @@ import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 
 final class Store {
-    private static final int GUIDE_CACHE_VERSION = 6;
     private static final long PLAYLIST_LIMIT = 40L * 1024 * 1024;
     private static final long GUIDE_LIMIT = 256L * 1024 * 1024;
     private static final long EPG_ONE_LIMIT = 512L * 1024 * 1024;
@@ -111,15 +113,13 @@ final class Store {
         final Guide guide;
         final long checkedAt;
         final String playlistFile;
+        final boolean restoring;
 
-        SavedGuide(Guide guide, long checkedAt) {
-            this(guide, checkedAt, "");
-        }
-
-        SavedGuide(Guide guide, long checkedAt, String playlistFile) {
+        SavedGuide(Guide guide, long checkedAt, String playlistFile, boolean restoring) {
             this.guide = guide;
             this.checkedAt = checkedAt;
             this.playlistFile = playlistFile;
+            this.restoring = restoring;
         }
     }
 
@@ -316,6 +316,7 @@ final class Store {
             currentGuide = null;
             preferences.edit().remove("recent_channels_" + source.id).apply();
             guideFile(source).delete();
+            startupGuideFile(source).delete();
             epgOneFile(source).delete();
         }
     }
@@ -325,65 +326,69 @@ final class Store {
         return cached != null && catalog != null && cached.playlistFile.equals(catalog.source.file) ? cached : null;
     }
 
-    SavedGuide readGuide(Catalog catalog) {
+    void restoreStartupGuide(Catalog catalog) {
         synchronized (GUIDE_LOCK) {
-            SavedGuide cached = cachedGuide(catalog);
-            if (cached != null) return cached;
-            long started = System.nanoTime();
-            SavedGuide loaded = readGuide(guideFile(catalog.source));
-            loaded.guide.indexTitles(catalog.playlist.channels);
-            SavedGuide indexed = new SavedGuide(loaded.guide, loaded.checkedAt, catalog.source.file);
-            Source active = source();
-            if (active != null && active.file.equals(catalog.source.file)) {
-                currentGuide = indexed;
-                Diagnostics.log(context, "guide_cache", "schedules=" + indexed.guide.schedules.size() + Diagnostics.elapsed(started));
-                notifyGuideChanged();
-            }
-            return indexed;
+            if (cachedGuide(catalog) == null) loadStartupGuide(catalog, System.currentTimeMillis());
         }
     }
 
-    private SavedGuide readGuide(AtomicFile file) {
-        Guide guide = new Guide();
-        try (InputStream input = new BufferedInputStream(file.openRead());
-             ByteArrayOutputStream buffer = new ByteArrayOutputStream()) {
-            byte[] chunk = new byte[16384];
-            for (int count; (count = input.read(chunk)) != -1;) {
-                if (buffer.size() + count > 48 * 1024 * 1024) return new SavedGuide(new Guide(), 0);
-                buffer.write(chunk, 0, count);
+    private GuideCache.Snapshot loadStartupGuide(Catalog catalog, long now) {
+        long started = System.nanoTime();
+        GuideCache.Snapshot startup = readGuideFile(startupGuideFile(catalog.source), now);
+        if (!startup.guide.schedules.isEmpty()) {
+            restoreGuideSnapshot(catalog, new SavedGuide(startup.guide, startup.checkedAt, catalog.source.file, true));
+            Diagnostics.log(context, "guide_cache_startup", "schedules=" + startup.guide.schedules.size() + Diagnostics.elapsed(started));
+        }
+        return startup;
+    }
+
+    SavedGuide readGuide(Catalog catalog) {
+        synchronized (GUIDE_LOCK) {
+            SavedGuide cached = cachedGuide(catalog);
+            if (cached != null && !cached.restoring) return cached;
+            long started = System.nanoTime();
+            long now = System.currentTimeMillis();
+            GuideCache.Snapshot startup = cached == null ? loadStartupGuide(catalog, now)
+                    : new GuideCache.Snapshot(cached.guide, cached.checkedAt);
+            GuideCache.Snapshot full = readGuideFile(guideFile(catalog.source), now);
+            boolean usableFull = !full.guide.schedules.isEmpty();
+            GuideCache.Snapshot restored = usableFull || startup.guide.schedules.isEmpty() ? full : startup;
+            if (restored.guide.schedules.isEmpty() && restored.checkedAt == 0) {
+                GuideCache.Snapshot supplement = readGuideFile(epgOneFile(catalog.source), now);
+                if (!supplement.guide.schedules.isEmpty()) restored = new GuideCache.Snapshot(supplement.guide, 0);
             }
-            JSONObject stored = new JSONObject(new String(buffer.toByteArray(), StandardCharsets.UTF_8));
-            JSONObject programmes = stored.getJSONObject("programmes");
-            for (java.util.Iterator<String> keys = programmes.keys(); keys.hasNext();) {
-                String key = keys.next();
-                JSONArray rows = programmes.getJSONArray(key);
-                List<Guide.Programme> schedule = new ArrayList<>();
-                for (int i = 0; i < rows.length(); i++) {
-                    JSONArray item = rows.getJSONArray(i);
-                    String title = item.getString(2);
-                    JSONObject extra = item.optJSONObject(3);
-                    Guide.Programme programme = extra == null ? new Guide.Programme(item.getLong(0), item.getLong(1), title)
-                            : new Guide.Programme(item.getLong(0), item.getLong(1), title, new Airing.Info(
-                                    Airing.Kind.valueOf(extra.optString("kind", "OTHER")), extra.optString("name", title),
-                                    extra.optString("description"), extra.optString("poster"), extra.optInt("year"),
-                                    extra.optString("imdbId"), extra.optString("kpId"), extra.optDouble("imdb", 0),
-                                    extra.optDouble("kp", 0), "").withOriginalTitle(extra.optString("originalTitle")));
-                    schedule.add(programme);
-                }
-                guide.schedules.put(key, schedule);
+            if (startup.guide.schedules.isEmpty() && !restored.guide.schedules.isEmpty()) {
+                restoreGuideSnapshot(catalog, new SavedGuide(restored.guide, restored.checkedAt, catalog.source.file, true));
             }
-            JSONObject channels = stored.optJSONObject("channels");
-            if (channels != null) {
-                for (java.util.Iterator<String> keys = channels.keys(); keys.hasNext();) {
-                    String key = keys.next();
-                    JSONArray info = channels.optJSONArray(key);
-                    if (info != null) guide.channelInfo.put(key,
-                            new Guide.ChannelInfo(Playlist.resolve("", info.optString(0)), info.optString(1)));
-                }
+            Guide indexed = new Guide();
+            indexed.schedules.putAll(restored.guide.schedules);
+            indexed.channelInfo.putAll(restored.guide.channelInfo);
+            indexed.indexTitles(catalog.playlist.channels);
+            SavedGuide result = new SavedGuide(indexed, restored.checkedAt, catalog.source.file, false);
+            restoreGuideSnapshot(catalog, result);
+            Diagnostics.log(context, "guide_cache", "schedules=" + indexed.schedules.size()
+                    + " checked_at=" + result.checkedAt + Diagnostics.elapsed(started));
+            if (usableFull && (startup.checkedAt != full.checkedAt || startup.guide.schedules.isEmpty())) {
+                saveGuide(catalog.source, startupGuideFile(catalog.source), full.guide, full.checkedAt, true);
             }
-            return new SavedGuide(guide, stored.optInt("version") == GUIDE_CACHE_VERSION ? stored.getLong("checked") : 0);
-        } catch (IOException | JSONException | IllegalArgumentException ignored) {
-            return new SavedGuide(new Guide(), 0);
+            return result;
+        }
+    }
+
+    private void restoreGuideSnapshot(Catalog catalog, SavedGuide snapshot) {
+        if (currentCatalog != catalog) return;
+        currentGuide = snapshot;
+        notifyGuideChanged();
+    }
+
+    private GuideCache.Snapshot readGuideFile(AtomicFile file, long now) {
+        try (Reader input = new BufferedReader(new InputStreamReader(file.openRead(), StandardCharsets.UTF_8))) {
+            return GuideCache.read(input, now);
+        } catch (FileNotFoundException ignored) {
+            return new GuideCache.Snapshot(new Guide(), 0);
+        } catch (IOException | IllegalArgumentException | IllegalStateException error) {
+            Diagnostics.log(context, "guide_cache_error", "error=" + error.getClass().getSimpleName());
+            return new GuideCache.Snapshot(new Guide(), 0);
         }
     }
 
@@ -430,11 +435,16 @@ final class Store {
                 if (keepCached || result.schedules.isEmpty()) result.fillGaps(cached.guide, now);
                 result.indexTitles(catalog.playlist.channels);
                 if (cancelled.getAsBoolean()) return;
-                publishGuide(catalog, request, result, now);
                 boolean saved;
                 synchronized (GUIDE_LOCK) {
                     if (cancelled.getAsBoolean()) return;
-                    saved = saveGuide(catalog.source, guideFile(catalog.source), result, now);
+                    saved = saveGuide(catalog.source, guideFile(catalog.source), result, now, false);
+                }
+                publishGuide(catalog, request, result, now);
+                if (saved) {
+                    synchronized (GUIDE_LOCK) {
+                        if (!cancelled.getAsBoolean()) saveGuide(catalog.source, startupGuideFile(catalog.source), result, now, true);
+                    }
                 }
                 Diagnostics.log(context, "guide_ready", "schedules=" + result.schedules.size() + " saved=" + saved + Diagnostics.elapsed(started));
             } finally {
@@ -450,54 +460,30 @@ final class Store {
     private void publishGuide(Catalog catalog, GuideRequest request, Guide guide, long checkedAt) {
         synchronized (GUIDE_LOCK) {
             if (guideRequest != request || currentCatalog != catalog) return;
-            currentGuide = new SavedGuide(guide, checkedAt, catalog.source.file);
+            currentGuide = new SavedGuide(guide, checkedAt, catalog.source.file, false);
         }
         notifyGuideChanged();
     }
 
-    private boolean saveGuide(Source source, AtomicFile file, Guide guide, long checkedAt) {
+    private boolean saveGuide(Source source, AtomicFile file, Guide guide, long checkedAt, boolean startup) {
         Source active = source();
         if (active == null || !active.file.equals(source.file)) return false;
         FileOutputStream stream = null;
         try {
-            JSONObject programmes = new JSONObject();
-            for (Map.Entry<String, List<Guide.Programme>> entry : guide.schedules.entrySet()) {
-                JSONArray rows = new JSONArray();
-                for (Guide.Programme programme : entry.getValue()) {
-                    Airing.Info info = programme.info;
-                    JSONArray row = new JSONArray().put(programme.start).put(programme.end).put(programme.title);
-                    if (info.kind != Airing.Kind.OTHER || !info.description.isEmpty() || !info.poster.isEmpty()
-                            || !info.imdbId.isEmpty() || !info.kpId.isEmpty() || info.imdb > 0 || info.kp > 0 || info.year > 0) {
-                        JSONObject extra = new JSONObject().put("kind", info.kind.name()).put("name", info.name);
-                        if (!info.description.isEmpty()) extra.put("description", info.description);
-                        if (!info.poster.isEmpty()) extra.put("poster", info.poster);
-                        if (info.year > 0) extra.put("year", info.year);
-                        if (!info.originalTitle.isEmpty()) extra.put("originalTitle", info.originalTitle);
-                        if (!info.imdbId.isEmpty()) extra.put("imdbId", info.imdbId);
-                        if (!info.kpId.isEmpty()) extra.put("kpId", info.kpId);
-                        if (info.imdb > 0) extra.put("imdb", info.imdb);
-                        if (info.kp > 0) extra.put("kp", info.kp);
-                        row.put(extra);
-                    }
-                    rows.put(row);
-                }
-                programmes.put(entry.getKey(), rows);
-            }
-            JSONObject channels = new JSONObject();
-            for (Map.Entry<String, Guide.ChannelInfo> entry : guide.channelInfo.entrySet()) {
-                Guide.ChannelInfo info = entry.getValue();
-                channels.put(entry.getKey(), new JSONArray().put(info.logo).put(info.description));
-            }
-            JSONObject saved = new JSONObject().put("version", GUIDE_CACHE_VERSION).put("checked", checkedAt)
-                    .put("programmes", programmes).put("channels", channels);
             stream = file.startWrite();
-            stream.write(saved.toString().getBytes(StandardCharsets.UTF_8));
+            GuideCache.write(new BufferedWriter(new OutputStreamWriter(stream, StandardCharsets.UTF_8)),
+                    guide, checkedAt, System.currentTimeMillis(), startup);
             file.finishWrite(stream);
             return true;
-        } catch (JSONException | IOException ignored) {
+        } catch (IOException | IllegalArgumentException error) {
             if (stream != null) file.failWrite(stream);
+            Diagnostics.log(context, "guide_cache_write_error", "error=" + error.getClass().getSimpleName());
             return false;
         }
+    }
+
+    private AtomicFile startupGuideFile(Source source) {
+        return new AtomicFile(new File(directory, "guide-startup-" + source.id + ".json"));
     }
 
     private AtomicFile guideFile(Source source) {
@@ -569,15 +555,15 @@ final class Store {
 
     private Guide epgOneSupplement(Catalog catalog, long now, boolean trustNumericIds, BooleanSupplier cancelled) {
         AtomicFile file = epgOneFile(catalog.source);
-        SavedGuide cached;
+        GuideCache.Snapshot cached;
         synchronized (GUIDE_LOCK) {
-            cached = readGuide(file);
+            cached = readGuideFile(file, now);
         }
         if (cached.checkedAt >= catalog.source.updatedAt && now - cached.checkedAt < EPG_ONE_CACHE_AGE) return cached.guide;
         Guide loaded = downloadGuide(EPG_ONE, catalog.playlist.channels, now, trustNumericIds, cancelled);
         if (loaded == null) return cached.guide;
         synchronized (GUIDE_LOCK) {
-            if (!cancelled.getAsBoolean()) saveGuide(catalog.source, file, loaded, now);
+            if (!cancelled.getAsBoolean()) saveGuide(catalog.source, file, loaded, now, false);
         }
         return loaded;
     }

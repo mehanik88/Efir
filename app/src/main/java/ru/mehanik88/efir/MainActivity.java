@@ -117,7 +117,7 @@ public class MainActivity extends Activity {
     private Guide guide = new Guide();
     private List<Show> movies = new ArrayList<>(), series = new ArrayList<>();
     private long guideCheckedAt;
-    private boolean guideWorking, catalogWorking, restoringPlaylist, searching, visible, playlistMode, compactNav, television, remoteLayout, inlineWatchControls;
+    private boolean guideWorking, guideRestoring, catalogWorking, restoringPlaylist, searching, visible, playlistMode, compactNav, television, remoteLayout, inlineWatchControls;
     private int tab, watchFilter, limit = PAGE_SIZE, gridColumns = 1;
     private Airing.Sort timeOrder, ratingSource;
     private Store.GuideRefresh guideRefresh;
@@ -318,7 +318,7 @@ public class MainActivity extends Activity {
     private boolean showingGuide() { return tab == LIVE || tab == WATCH && !playlistMode; }
 
     private boolean guideRefreshDue() {
-        return catalog != null && !catalog.playlist.channels.isEmpty() && !guideWorking
+        return catalog != null && !catalog.playlist.channels.isEmpty() && !guideWorking && !guideRestoring
                 && guideRefresh.due(guideCheckedAt, System.currentTimeMillis());
     }
 
@@ -396,7 +396,7 @@ public class MainActivity extends Activity {
     }
 
     private boolean syncCatalog() {
-        if (catalogWorking) return false;
+        if (catalogWorking) return restoringPlaylist && catalog != null && syncGuide(false);
         Store.Source active = store.source();
         Store.Catalog cached = store.cachedCatalog(active);
         if (active != null && cached == null) return false;
@@ -420,6 +420,7 @@ public class MainActivity extends Activity {
                 && (saved == null || store.guideUpdating(catalog));
         boolean changed = working != guideWorking;
         guideWorking = working;
+        guideRestoring = saved != null && saved.restoring;
         if (saved != null && guide != saved.guide) {
             guide = saved.guide;
             guideCheckedAt = saved.checkedAt;
@@ -455,7 +456,10 @@ public class MainActivity extends Activity {
         catalogWorker.execute(() -> {
             try {
                 Store.Catalog loaded = operation.load();
-                if (restore) runOnUiThread(() -> applyRestoredPlaylist(loaded));
+                if (restore) {
+                    store.restoreStartupGuide(loaded);
+                    runOnUiThread(() -> applyRestoredPlaylist(loaded));
+                }
                 store.readGuide(loaded);
                 runOnUiThread(() -> {
                     if (isDestroyed()) return;
@@ -802,7 +806,7 @@ public class MainActivity extends Activity {
         airingGuide = guide;
         airingPlaylist = playlist;
         nextAiringRefresh = next.nextChange;
-        if (changed) filmCatalog.setAiring(airingEntries);
+        if (changed && !guideRestoring) filmCatalog.setAiring(airingEntries);
         return changed;
     }
 
@@ -858,7 +862,7 @@ public class MainActivity extends Activity {
         last = Math.min(matches.size(), Math.max(first + 8, last));
         List<Airing.Entry> visibleEntries = new ArrayList<>(matches.subList(first, last));
         if (details != null && !visibleEntries.contains(details)) visibleEntries.add(0, details);
-        filmCatalog.requestArtwork(visibleEntries);
+        if (!guideRestoring) filmCatalog.requestArtwork(visibleEntries);
         int scored = 0, active = 0, queued = 0, retry = 0;
         for (Airing.Entry entry : matches) {
             RatingState state = filmCatalog.ratingState(entry, ratingSource, now);
@@ -1733,13 +1737,13 @@ public class MainActivity extends Activity {
         epg.addView(action(custom.isEmpty() ? "Добавить ссылку XMLTV" : "Изменить ссылку XMLTV", "link", false, this::showGuideDialog), MATCH, dp(this, 46));
         if (catalog != null && !catalog.playlist.channels.isEmpty()) {
             gap(epg, 8);
+            if (guideCheckedAt > 0) {
+                epg.addView(text(this, "Источники проверены " + format(UPDATED, guideCheckedAt), 12, MUTED, 400), MATCH, WRAP);
+                gap(epg, 8);
+            }
             if (guideWorking) {
                 epg.addView(text(this, "Ищем телепрограмму…", 13, MINT, 500), MATCH, WRAP);
             } else {
-                if (guideCheckedAt > 0) {
-                    epg.addView(text(this, "Источники проверены " + format(UPDATED, guideCheckedAt), 12, MUTED, 400), MATCH, WRAP);
-                    gap(epg, 8);
-                }
                 epg.addView(action("Обновить программу", "refresh", false, () -> startGuide(true)), MATCH, dp(this, 46));
             }
         }
