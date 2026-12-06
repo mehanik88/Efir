@@ -1,0 +1,54 @@
+name: Refresh local title index
+
+on:
+  schedule:
+    - cron: '23 04 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency: efir-title-index
+
+jobs:
+  refresh:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Refresh titles from Wikimedia
+        run: |
+          set -euo pipefail
+          seed=app/src/main/assets/wikidata-titles-20261203-r2.sqlite.bin
+          status=0
+          git ls-remote --exit-code --heads origin title-index >/dev/null || status=$?
+          case "$status" in
+            0)
+              git fetch --depth=1 origin refs/heads/title-index:refs/remotes/origin/title-index
+              seed="$RUNNER_TEMP/previous.sqlite.gz"
+              git show origin/title-index:titles-v1.sqlite.gz > "$seed"
+              ;;
+            2) ;;
+            *) exit "$status" ;;
+          esac
+          python tools/update_title_index.py --seed "$seed" --output "$RUNNER_TEMP/efir-title-index"
+      - name: Publish title index
+        run: |
+          set -euo pipefail
+          if git show-ref --verify --quiet refs/remotes/origin/title-index; then
+            git switch --detach origin/title-index
+          else
+            git switch --orphan title-index
+          fi
+          cp "$RUNNER_TEMP/efir-title-index/titles-v1.sqlite.gz" .
+          cp "$RUNNER_TEMP/efir-title-index/titles-v1.sha256" .
+          git add titles-v1.sqlite.gz titles-v1.sha256
+          if git diff --cached --quiet; then exit 0; fi
+          git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+            commit -m 'Update Efir title index'
+          git push origin HEAD:refs/heads/title-index

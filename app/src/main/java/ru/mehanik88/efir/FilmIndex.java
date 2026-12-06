@@ -1,6 +1,7 @@
 package ru.mehanik88.efir;
 
 import android.content.Context;
+import android.content.SharedPreferences;
 import android.database.Cursor;
 import android.database.sqlite.SQLiteDatabase;
 import android.database.sqlite.SQLiteException;
@@ -14,9 +15,13 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
+import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.StandardCopyOption;
+import java.security.DigestInputStream;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
@@ -29,17 +34,21 @@ import java.util.zip.GZIPInputStream;
 
 final class FilmIndex {
     private static final String TITLES = "wikidata-titles-20261203-r2.sqlite";
+    private static final String TITLES_SOURCE = "https://raw.githubusercontent.com/mehanik88/Efir/title-index/titles-v1";
     private static final String DATASET = "https://datasets.imdbws.com/title.ratings.tsv.gz";
     private static final long DAY = 86_400_000L;
     private static final Object TITLES_LOCK = new Object(), RATINGS_LOCK = new Object();
     private static final Pattern EPISODE_SUFFIX = Pattern.compile("\\s*[-–—]{1,2}\\s*\\d{1,2}\\s*[-–—_]\\s*\\d{1,3}\\s*$");
     private final Context context;
-    private final File titles, scores, legacy;
+    private final File titles, downloadedTitles, scores, legacy;
+    private final SharedPreferences titleState;
     private long nextRefresh;
 
     FilmIndex(Context context) {
         this.context = context.getApplicationContext();
         titles = new File(this.context.getFilesDir(), TITLES);
+        downloadedTitles = new File(this.context.getFilesDir(), "titles-v1.sqlite");
+        titleState = this.context.getSharedPreferences("title-index", Context.MODE_PRIVATE);
         scores = new File(this.context.getFilesDir(), "imdb-scores.sqlite");
         legacy = new File(this.context.getCacheDir(), "film-info/imdb-ratings.tsv.gz");
     }
@@ -48,10 +57,12 @@ final class FilmIndex {
         long started = System.nanoTime();
         Map<String, Airing.Info> result = new LinkedHashMap<>();
         try {
+            File source;
             synchronized (TITLES_LOCK) {
-                if (!titles.isFile()) extractTitles();
+                source = downloadedTitles.isFile() ? downloadedTitles : titles;
+                if (!source.isFile()) extractTitles();
             }
-            try (SQLiteDatabase db = open(titles)) {
+            try (SQLiteDatabase db = open(source)) {
                 for (Map.Entry<String, Airing.Info> entry : batch.entrySet()) {
                     Airing.Info match = findTitle(db, entry.getValue());
                     if (match != null) result.put(entry.getKey(), match);
@@ -62,6 +73,56 @@ final class FilmIndex {
         }
         Diagnostics.log(context, "local_titles_lookup", "requested=" + batch.size() + " matched=" + result.size() + Diagnostics.elapsed(started));
         return result;
+    }
+
+    enum TitleRefresh { UPDATED, CURRENT, RETRY }
+
+    TitleRefresh refreshTitles() {
+        long now = System.currentTimeMillis();
+        if (downloadedTitles.isFile() && now - titleState.getLong("checked", 0) < DAY) return TitleRefresh.CURRENT;
+        long started = System.nanoTime();
+        try {
+            String revision;
+            try (Network.Response response = Network.open(TITLES_SOURCE + ".sha256", 128, 5000, "text/plain");
+                 BufferedReader reader = new BufferedReader(new InputStreamReader(response.input, StandardCharsets.US_ASCII))) {
+                revision = reader.readLine();
+            }
+            if (revision == null || !revision.matches("[0-9a-f]{64}")) throw new IOException("Invalid title index revision");
+            boolean changed = !downloadedTitles.isFile() || !revision.equals(titleState.getString("revision", ""));
+            if (changed) downloadTitles(revision);
+            titleState.edit().putString("revision", revision).putLong("checked", now).apply();
+            Diagnostics.log(context, "local_titles_refresh", "result=" + (changed ? "updated" : "current") + Diagnostics.elapsed(started));
+            return changed ? TitleRefresh.UPDATED : TitleRefresh.CURRENT;
+        } catch (IOException | SQLiteException | NoSuchAlgorithmException error) {
+            Diagnostics.log(context, "local_titles_refresh", "result=retry error=" + error.getClass().getSimpleName()
+                    + Diagnostics.elapsed(started));
+            return TitleRefresh.RETRY;
+        }
+    }
+
+    private void downloadTitles(String revision) throws IOException, NoSuchAlgorithmException {
+        File temp = File.createTempFile("titles-", ".sqlite", titles.getParentFile());
+        try {
+            MessageDigest digest = MessageDigest.getInstance("SHA-256");
+            try (Network.Response response = Network.open(TITLES_SOURCE + ".sqlite.gz", 64L * 1024 * 1024,
+                    10_000, "application/gzip, */*")) {
+                Files.copy(new DigestInputStream(response.input, digest), temp.toPath(), StandardCopyOption.REPLACE_EXISTING);
+            }
+            String actual = String.format(Locale.ROOT, "%064x", new BigInteger(1, digest.digest()));
+            if (!revision.equals(actual)) throw new IOException("Title index checksum mismatch");
+            try (SQLiteDatabase db = open(temp);
+                 Cursor names = db.rawQuery("SELECT name, kind, year, imdb, kp FROM titles LIMIT 1", null);
+                 Cursor links = db.rawQuery("SELECT kp, imdb FROM kp_ids LIMIT 1", null);
+                 Cursor integrity = db.rawQuery("PRAGMA quick_check", null)) {
+                if (db.getVersion() != 1 || !names.moveToFirst() || !links.moveToFirst()
+                        || !integrity.moveToFirst() || !"ok".equals(integrity.getString(0))) {
+                    throw new IOException("Invalid title index");
+                }
+            }
+            synchronized (TITLES_LOCK) {
+                Files.move(temp.toPath(), downloadedTitles.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+            }
+        } finally { temp.delete(); }
     }
 
     private void extractTitles() throws IOException {
