@@ -127,6 +127,7 @@ final class Airing {
     static Info describe(Playlist.Entry channel, Guide.Programme programme) {
         Info info = programme.info;
         String base = normalizedTitle(info.name.split("[│┊|]", 2)[0]);
+        info = identifyProgramme(channel, info, base);
         if (base.equals("решала") && (normalizedTitle(channel.title).matches("че(?: hd)?")
                 || channel.id.equalsIgnoreCase("che")
                 || info.description.startsWith("Каждый день тысячи россиян становятся жертвами аферистов"))) {
@@ -151,9 +152,31 @@ final class Airing {
         return info;
     }
 
+    private static Info identifyProgramme(Playlist.Entry channel, Info info, String title) {
+        if (title.equals("ведьмак") && info.kind == Kind.SERIES && (info.year == 2002
+                || info.year == 0 && Playlist.searchKey(info.description).startsWith("сказочное средневековье."))) {
+            return identify(info, Kind.SERIES, 2002, "tt1070742", "416830").withOriginalTitle("The Hexer");
+        }
+        if (title.equals("командная игра") && normalizedTitle(channel.title).matches("(?:vf )?доктор хаус(?: (?:hd|fhd|4k))?")
+                && (info.kind == Kind.SERIES || info.kind == Kind.OTHER)) {
+            return identify(info, Kind.SERIES, 2004, "tt0412142", "178710").withOriginalTitle("House");
+        }
+        if (info.kind == Kind.SERIES && (title.equals("симпсоны")
+                || title.startsWith("симпсоны ") && title.matches("симпсоны [1-9][0-9]?") && normalizedTitle(channel.title).matches("(?:cineman |vf )?симпсоны(?: (?:hd|fhd|4k))?"))
+                && info.year == 0) {
+            return identify(info, Kind.SERIES, 1989, "tt0096697", "").withOriginalTitle("The Simpsons");
+        }
+        if (title.equals("сказка на острове") && (info.year == 0 || info.year == 2021)
+                && (info.kind == Kind.SERIES || normalizedTitle(channel.title).matches(".*(?:турк|turk) фильм.*"))) {
+            return identify(info, Kind.SERIES, 2021, "tt14411808", "").withOriginalTitle("Be My Sunshine");
+        }
+        return info;
+    }
+
     private static Info identify(Info info, Kind kind, int year, String imdbId, String kpId) {
-        if (!info.imdbId.isEmpty() && !info.imdbId.equals(imdbId) || !info.kpId.isEmpty() && !info.kpId.equals(kpId)) return info;
-        return new Info(kind, info.name, info.description, info.poster, year, imdbId, kpId, info.imdb, info.kp, info.source, info.originalTitle);
+        if (!info.imdbId.isEmpty() && !info.imdbId.equals(imdbId) || !kpId.isEmpty() && !info.kpId.isEmpty() && !info.kpId.equals(kpId)) return info;
+        return new Info(kind, info.name, info.description, info.poster, year, imdbId,
+                kpId.isEmpty() ? info.kpId : kpId, info.imdb, info.kp, info.source, info.originalTitle);
     }
 
     private static String posterId(String poster) {

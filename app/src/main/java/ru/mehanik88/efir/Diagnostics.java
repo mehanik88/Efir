@@ -63,7 +63,7 @@ final class Diagnostics {
                     downloadScheduled = true;
                     worker.schedule(() -> {
                         downloadScheduled = false;
-                        try { copyToDownloads(app, sessionName, true); }
+                        try { copyToDownloads(app); }
                         catch (IOException | SecurityException ignored) { }
                     }, 3, TimeUnit.SECONDS);
                 }
@@ -73,11 +73,10 @@ final class Diagnostics {
 
     static void exportToDownloads(Context context, Consumer<Boolean> complete) {
         Context app = context.getApplicationContext();
-        String name = reportName();
         worker.execute(() -> {
             try {
                 flush(privateFile(app));
-                copyToDownloads(app, name, false);
+                copyToDownloads(app);
                 complete.accept(true);
             } catch (IOException | SecurityException ignored) {
                 complete.accept(false);
@@ -93,10 +92,11 @@ final class Diagnostics {
         return "Efir-diagnostics-" + FILE_TIME.format(ZonedDateTime.now()) + ".txt";
     }
 
-    private static void copyToDownloads(Context app, String name, boolean session) throws IOException {
+    private static void copyToDownloads(Context app) throws IOException {
+        String name = sessionName;
         byte[] report = privateFile(app).readFully();
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
-            if (session && sessionFile != null && sessionFile.isFile()) {
+            if (sessionFile != null && sessionFile.isFile()) {
                 writeLegacyReport(sessionFile, report);
                 return;
             }
@@ -110,7 +110,7 @@ final class Diagnostics {
             }
             try {
                 writeLegacyReport(destination, report);
-                if (session) sessionFile = destination;
+                sessionFile = destination;
             } catch (IOException | SecurityException error) {
                 destination.delete();
                 throw error;
@@ -118,7 +118,7 @@ final class Diagnostics {
             return;
         }
         ContentResolver resolver = app.getContentResolver();
-        if (session && sessionDownload != null) {
+        if (sessionDownload != null) {
             try {
                 writeReport(resolver, sessionDownload, report);
                 return;
@@ -138,7 +138,7 @@ final class Diagnostics {
             values.clear();
             values.put(MediaStore.Downloads.IS_PENDING, 0);
             if (resolver.update(destination, values, null, null) == 0) throw new IOException("Cannot publish report");
-            if (session) sessionDownload = destination;
+            sessionDownload = destination;
         } catch (IOException | SecurityException error) {
             resolver.delete(destination, null, null);
             throw error;

@@ -1800,7 +1800,7 @@ public class MainActivity extends Activity {
                 this::showPlaybackTransparency), MATCH, dp(this, 46));
         gap(content, 22);
         panelTitle("IMDb и диагностика", "file");
-        content.addView(action("Сохранить новый журнал в «Загрузки»", "file", false, this::saveDiagnosticsFile), MATCH, dp(this, 46));
+        content.addView(action("Сохранить журнал сеанса в «Загрузки»", "file", false, this::saveDiagnosticsFile), MATCH, dp(this, 46));
         gap(content, 22);
         panelTitle("Оформление", "theme");
         int selected = Math.max(0, java.util.Arrays.asList(THEME_KEYS).indexOf(store.theme()));
