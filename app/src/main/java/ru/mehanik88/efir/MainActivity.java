@@ -827,7 +827,7 @@ public class MainActivity extends Activity {
             if (watchFilter == 1 && entry.info.kind != Airing.Kind.FILM) continue;
             if (watchFilter == 2 && entry.info.kind != Airing.Kind.SERIES) continue;
             if (!term.isEmpty() && !Playlist.searchKey(entry.info.name + " " + entry.channel.title).contains(term)) continue;
-            Airing.Entry enriched = entry.withInfo(filmCatalog.enrich(entry.info));
+            Airing.Entry enriched = entry.withInfo(filmCatalog.enrich(entry));
             matches.add(enriched);
             if (openBroadcast != null && openBroadcast.channel == entry.channel
                     && openBroadcast.programme.start == entry.programme.start) details = enriched;
@@ -1125,7 +1125,7 @@ public class MainActivity extends Activity {
         details.addView(kp, MATCH, WRAP);
         openBroadcast = entry;
         refreshBroadcastRatings = () -> {
-            Airing.Entry updated = entry.withInfo(filmCatalog.enrich(entry.original));
+            Airing.Entry updated = entry.withInfo(filmCatalog.enrich(entry));
             long now = System.currentTimeMillis();
             setDetailRating(imdb, updated, Airing.Sort.IMDB, now);
             setDetailRating(kp, updated, Airing.Sort.KINOPOISK, now);
@@ -1138,7 +1138,7 @@ public class MainActivity extends Activity {
             String host = Uri.parse(info.source).getHost();
             String credit = host != null && host.endsWith(".wikipedia.org") ? "Википедия · CC BY-SA"
                     : "commons.wikimedia.org".equals(host) ? "Wikimedia Commons" : "www.tvmaze.com".equals(host) ? "TVmaze"
-                    : "www.stremio.com".equals(host) ? "Cinemeta" : "Источник данных";
+                    : "www.stremio.com".equals(host) ? "Cinemeta" : "rutube.ru".equals(host) ? "Rutube" : "Источник данных";
             TextView attribution = text(this, credit, 13, MINT, 500);
             padding(attribution, 8, 10, 8, 10);
             click(attribution, PANEL, 8, BORDER, () -> {
@@ -1642,7 +1642,7 @@ public class MainActivity extends Activity {
         Airing.Entry entry = new Airing.Entry(channel, programme, original);
         boolean canEnrich = original.kind != Airing.Kind.OTHER;
         refreshGuideProgramme = () -> {
-            Airing.Info info = canEnrich ? filmCatalog.enrich(original) : original;
+            Airing.Info info = canEnrich ? filmCatalog.enrich(entry) : original;
             String summary = info.description.isEmpty() ? "Описание пока недоступно" : info.description;
             if (!TextUtils.equals(description.getText(), summary)) description.setText(summary);
             if (!info.poster.equals(poster.getTag())) {

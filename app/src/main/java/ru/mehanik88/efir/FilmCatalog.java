@@ -37,6 +37,8 @@ import java.util.regex.Pattern;
 final class FilmCatalog {
     private static final long HOUR = 3_600_000L;
     private static final long RETRY_DELAY = 120_000L;
+    private static final long RUTUBE_CACHE_AGE = 7 * 24 * HOUR;
+    private static final String RUTUBE_SEARCH = "https://rutube.ru/api/search/video/?format=json&query=";
     private static final Set<String> FILM_TYPES = new HashSet<>(Arrays.asList("Q11424", "Q202866", "Q506240", "Q226730", "Q20650540", "Q229390", "Q24862"));
     private static final Set<String> SERIES_TYPES = new HashSet<>(Arrays.asList("Q5398426", "Q526877", "Q1259759", "Q1366112", "Q581714", "Q21191270"));
     private static final Pattern CYRILLIC = Pattern.compile("[А-Яа-яЁё]");
@@ -63,6 +65,10 @@ final class FilmCatalog {
     private final ExecutorService widgets = Executors.newFixedThreadPool(5);
     private final ExecutorService ratings = Executors.newSingleThreadExecutor();
     private final ExecutorService titleWorker = Executors.newSingleThreadExecutor();
+    private final ExecutorService rutubeWorker = Executors.newSingleThreadExecutor();
+    private final Set<String> pendingRutube = new HashSet<>();
+    private final LruCache<String, Cached> rutubeResults = new LruCache<>(1024);
+    private volatile long rutubeBlockedUntil;
     private final Set<String> pending = new HashSet<>();
     private final Set<String> localPending = new HashSet<>(), titlePending = new HashSet<>();
     private final Set<String> localChecked = new HashSet<>(), titleChecked = new HashSet<>();
@@ -155,7 +161,19 @@ final class FilmCatalog {
         Double imdb = imdbScores.get(combined.imdbId);
         double imdbScore = combined.imdb > 0 ? combined.imdb : widget != null && widget.imdb > 0 ? widget.imdb : imdb == null ? 0 : imdb;
         double kpScore = combined.kp > 0 ? combined.kp : widget == null ? 0 : widget.kp;
-        return imdbScore == combined.imdb && kpScore == combined.kp ? combined : combined.withRatings(imdbScore, kpScore);
+        Airing.Info rated = imdbScore == combined.imdb && kpScore == combined.kp
+                ? combined : combined.withRatings(imdbScore, kpScore);
+        Cached rutube = rutubeResults.get(rutubeKey(original, ""));
+        return rutube == null ? rated : rated.fill(usablePoster(key, rutube.info));
+    }
+
+    Airing.Info enrich(Airing.Entry entry) {
+        Airing.Info info = enrich(entry.original);
+        if (info.kind != Airing.Kind.SERIES) return info;
+        String episode = RutubeMetadata.episodeKey(entry.programme.title);
+        if (episode.isEmpty()) return info;
+        Cached rutube = rutubeResults.get(rutubeKey(entry.original, episode));
+        return rutube == null ? info : info.fill(usablePoster(entry.original.lookupKey(), rutube.info));
     }
 
     private Airing.Info usablePoster(String key, Airing.Info info) {
@@ -209,7 +227,7 @@ final class FilmCatalog {
                     if (info == null) continue;
                     RatingHistory.Result previous = saved.get(key);
                     if (previous != null) savedRatings.put(key, previous);
-                    if (previous == null || !previous.complete) {
+                    if (previous == null || !previous.complete || previous.info.kp == 0 && info.kp == 0) {
                         ratingQueue.put(key, info);
                         queued++;
                     } else restored++;
@@ -227,6 +245,10 @@ final class FilmCatalog {
             Airing.Info info = entry.info;
             String key = entry.original.lookupKey();
             if (info.poster.isEmpty()) queueArtwork(entry.original, info, now, false);
+            if (info.poster.isEmpty() || info.description.isEmpty()) {
+                String episode = info.kind == Airing.Kind.SERIES ? RutubeMetadata.episodeKey(entry.programme.title) : "";
+                if (info.kind == Airing.Kind.FILM || !episode.isEmpty()) queueRutube(entry.original, episode, now);
+            }
             if ((info.poster.isEmpty() || info.description.isEmpty()) && !ratingQueue.containsKey(key) && !loadingRatings.contains(key)) {
                 queueFacts(key, info, now);
             }
@@ -256,11 +278,14 @@ final class FilmCatalog {
             Map.Entry<String, Airing.Info> entry = it.next();
             String key = entry.getKey();
             Airing.Info original = entry.getValue(), info = enrich(original);
-            boolean complete = processRating(key, original, info, now, local, remote);
             RatingHistory.Result previous = savedRatings.get(key);
-            if (complete || hasProgress(original, info, previous)) {
+            boolean previouslyComplete = previous != null && previous.complete;
+            boolean complete = previouslyComplete
+                    ? info.kp > 0 || rutubeRatingChecked(original, now)
+                    : processRating(key, original, info, now, local, remote);
+            if ((complete && !previouslyComplete) || hasProgress(original, info, previous)) {
                 Airing.Info scores = metadata(info.kind, "", "", 0, info.imdbId, info.kpId, "").withRatings(info.imdb, info.kp);
-                RatingHistory.Result result = new RatingHistory.Result(scores, complete);
+                RatingHistory.Result result = new RatingHistory.Result(scores, complete || previouslyComplete);
                 savedRatings.put(key, result);
                 changes.put(key, result);
             }
@@ -303,7 +328,9 @@ final class FilmCatalog {
         Scores widget = widgetScores.get(info.kpId);
         if (widget != null && widget.retry) retryAt(widget.expires, now);
         boolean widgetDone = info.kpId.isEmpty() || widget != null && !widget.retry && !pendingWidgets.contains(info.kpId);
-        boolean kpDone = info.kp > 0 || (info.kpId.isEmpty() ? idsChecked : widgetDone);
+        boolean rutubeDone = info.kp > 0 || !widgetDone
+                || info.kpId.isEmpty() && !localChecked.contains(key) || rutubeRatingChecked(original, now);
+        boolean kpDone = info.kp > 0 || (info.kpId.isEmpty() ? idsChecked : widgetDone) && rutubeDone;
         if (info.imdb > 0) return kpDone;
         if (imdbRetry > now && !info.imdbId.isEmpty()) retryAt(imdbRetry, now);
         boolean imdbIndexed = info.imdbId.isEmpty() ? idsChecked : imdbMisses.contains(info.imdbId);
@@ -354,10 +381,18 @@ final class FilmCatalog {
             scheduleRatingWork(nextTitleBatch);
             return;
         }
-        Airing.Info first = candidates.values().iterator().next();
-        String language = titleLanguage(first);
+        String firstKey = candidates.keySet().iterator().next();
+        for (String key : candidates.keySet()) {
+            if (titleRetry.get(key) == null) {
+                firstKey = key;
+                break;
+            }
+        }
+        String language = titleLanguage(candidates.get(firstKey));
+        boolean firstAttempt = titleRetry.get(firstKey) == null;
         Map<String, Airing.Info> batch = new LinkedHashMap<>();
         for (Map.Entry<String, Airing.Info> entry : candidates.entrySet()) {
+            if (firstAttempt && titleRetry.get(entry.getKey()) != null) continue;
             if (titleLanguage(entry.getValue()).equals(language)) batch.put(entry.getKey(), entry.getValue());
             if (batch.size() == 12) break;
         }
@@ -366,17 +401,24 @@ final class FilmCatalog {
             long started = System.nanoTime();
             Map<String, Airing.Info> result = new LinkedHashMap<>();
             boolean unavailable = false;
+            int httpStatus = 0;
+            long providerDelay = 0;
             try { result.putAll(networkTitles(batch, language)); }
-            catch (IOException | JSONException error) { unavailable = true; }
+            catch (Network.HttpError error) {
+                unavailable = true;
+                httpStatus = error.status;
+                providerDelay = error.status == 429 ? Math.max(RETRY_DELAY, error.retryAfter) : error.retryAfter;
+            } catch (IOException | JSONException error) { unavailable = true; }
             Diagnostics.log(context, "title_batch", "language=" + language + " requested=" + batch.size()
-                    + " matched=" + result.size() + " unavailable=" + unavailable + Diagnostics.elapsed(started));
+                    + " matched=" + result.size() + " unavailable=" + unavailable + " http=" + httpStatus + Diagnostics.elapsed(started));
             boolean failed = unavailable;
+            long batchDelay = providerDelay;
             main.post(() -> {
                 if (closed) return;
                 long finished = System.currentTimeMillis();
-                nextTitleBatch = finished + (failed ? RETRY_DELAY : 400);
+                nextTitleBatch = after(finished, Math.max(batchDelay, 400));
                 for (String key : batch.keySet()) {
-                    if (failed) titleRetry.put(key, nextTitleBatch);
+                    if (failed) titleRetry.put(key, after(finished, Math.max(RETRY_DELAY, batchDelay)));
                     else {
                         if (airing.containsKey(key)) titleChecked.add(key);
                         titleRetry.remove(key);
@@ -483,7 +525,8 @@ final class FilmCatalog {
         if (!ratingQueue.containsKey(key)) return RatingState.MISSING;
         boolean imdb = source == Airing.Sort.IMDB;
         if (localPending.contains(key) || titlePending.contains(key) || pending.contains(key) || pendingWidgets.contains(info.kpId)
-                || imdb && (pendingArtwork.contains(key) || checkingImdb.contains(info.imdbId))) return RatingState.ACTIVE;
+                || imdb && (pendingArtwork.contains(key) || checkingImdb.contains(info.imdbId))
+                || !imdb && pendingRutube.contains(rutubeKey(entry.original, ""))) return RatingState.ACTIVE;
         if (imdb && imdbRetry > now && !info.imdbId.isEmpty() && !imdbMisses.contains(info.imdbId)) return RatingState.UNAVAILABLE;
         if (retryTime(key, info, imdb, now) != Long.MAX_VALUE) return RatingState.RETRY;
         return RatingState.QUEUED;
@@ -510,12 +553,95 @@ final class FilmCatalog {
         }
         Scores widget = widgetScores.get(info.kpId);
         if (widget != null && widget.retry && widget.expires > now) next = Math.min(next, widget.expires);
+        if (!imdb && info.kp == 0) {
+            Cached rutube = rutubeResults.get(rutubeKey(key, ""));
+            if (rutube == null && rutubeBlockedUntil > now) next = Math.min(next, rutubeBlockedUntil);
+            if (rutube != null && rutube.retry && rutube.expires > now) next = Math.min(next, rutube.expires);
+        }
         if (imdb) {
             if (imdbRetry > now && !info.imdbId.isEmpty() && !imdbMisses.contains(info.imdbId)) next = Math.min(next, imdbRetry);
             Cached art = alternatives.get(key);
             if (art != null && art.retry && art.expires > now) next = Math.min(next, art.expires);
         }
         return next;
+    }
+
+    private static long after(long now, long delay) {
+        return delay > Long.MAX_VALUE - now ? Long.MAX_VALUE : now + delay;
+    }
+
+    private static String rutubeKey(Airing.Info original, String episode) {
+        return rutubeKey(original.lookupKey(), episode);
+    }
+
+    private static String rutubeKey(String titleKey, String episode) {
+        return "rutube\n" + titleKey + "\n" + episode;
+    }
+
+    private boolean rutubeRatingChecked(Airing.Info original, long now) {
+        Cached result = queueRutube(original, "", now);
+        return result != null && !result.retry;
+    }
+
+    private Cached queueRutube(Airing.Info original, String episode, long now) {
+        String key = rutubeKey(original, episode);
+        Cached previous = rutubeResults.get(key);
+        if (previous != null && previous.expires > now) {
+            if (previous.retry) retryAt(previous.expires, now);
+            return previous;
+        }
+        String title = original.name.trim();
+        if (original.kind == Airing.Kind.OTHER || title.length() < 2 || title.length() > 150) {
+            return new Cached(RutubeMetadata.empty(original.kind), "", Long.MAX_VALUE);
+        }
+        if (rutubeBlockedUntil > now) {
+            retryAt(rutubeBlockedUntil, now);
+            return null;
+        }
+        if (pendingRutube.size() >= 3 || !pendingRutube.add(key)) return null;
+        rutubeWorker.execute(() -> {
+            Cached cached = readCached(key, original.kind);
+            if (cached == null) {
+                cached = lookupRutube(original, episode);
+                if (!cached.retry) writeCached(key, cached);
+            }
+            Cached result = cached;
+            main.post(() -> {
+                if (closed) return;
+                rutubeResults.put(key, result);
+                pendingRutube.remove(key);
+                ratingChanged();
+            });
+        });
+        return null;
+    }
+
+    private Cached lookupRutube(Airing.Info original, String episode) {
+        long now = System.currentTimeMillis();
+        if (rutubeBlockedUntil > now) {
+            return new Cached(RutubeMetadata.empty(original.kind), "", rutubeBlockedUntil, true);
+        }
+        String query = original.name;
+        if (original.kind == Airing.Kind.FILM && original.year > 0) query += " " + original.year;
+        if (!episode.isEmpty()) {
+            String[] parts = episode.split(":", 2);
+            query += ", " + parts[0] + " сезон, " + parts[1] + " серия";
+        }
+        try {
+            JSONObject response = json(RUTUBE_SEARCH + Uri.encode(query));
+            Airing.Info matched = RutubeMetadata.match(response.optJSONArray("results"), original, episode);
+            Diagnostics.log(context, "rutube_match", "kind=" + original.kind + " episode=" + !episode.isEmpty()
+                    + " kp=" + (matched.kp > 0) + " poster=" + !matched.poster.isEmpty()
+                    + " description=" + !matched.description.isEmpty());
+            return new Cached(matched, "", System.currentTimeMillis() + RUTUBE_CACHE_AGE);
+        } catch (Network.HttpError error) {
+            now = System.currentTimeMillis();
+            long until = after(now, Math.max(RETRY_DELAY, error.retryAfter));
+            if (error.status == 429 || error.status == 403 || error.retryAfter > 0) rutubeBlockedUntil = until;
+            return new Cached(RutubeMetadata.empty(original.kind), "", until, true);
+        } catch (IOException | JSONException error) {
+            return new Cached(RutubeMetadata.empty(original.kind), "", System.currentTimeMillis() + RETRY_DELAY, true);
+        }
     }
 
     private void queueFacts(String key, Airing.Info original, long now) {
@@ -644,6 +770,7 @@ final class FilmCatalog {
         widgets.shutdownNow();
         ratings.shutdownNow();
         titleWorker.shutdownNow();
+        rutubeWorker.shutdownNow();
         HISTORY_WORKER.execute(history::close);
     }
 
@@ -971,14 +1098,14 @@ final class FilmCatalog {
         long started = System.nanoTime();
         String host = Uri.parse(address).getHost();
         String source = "www.wikidata.org".equals(host) ? "wikidata" : "v3-cinemeta.strem.io".equals(host) ? "cinemeta"
-                : "api.tvmaze.com".equals(host) ? "tvmaze" : "wikipedia";
+                : "api.tvmaze.com".equals(host) ? "tvmaze" : "rutube.ru".equals(host) ? "rutube" : "wikipedia";
         try (Network.Response response = Network.open(address, 2 * 1024 * 1024, 3500, "application/json")) {
             String result = readText(response.input, 2 * 1024 * 1024);
             Diagnostics.log(context, "metadata_request", "source=" + source + " status=ok" + Diagnostics.elapsed(started));
             return result;
         } catch (IOException error) {
-            Diagnostics.log(context, "metadata_request", "source=" + source + " status=" + error.getClass().getSimpleName()
-                    + Diagnostics.elapsed(started));
+            String status = error instanceof Network.HttpError ? "http_" + ((Network.HttpError) error).status : error.getClass().getSimpleName();
+            Diagnostics.log(context, "metadata_request", "source=" + source + " status=" + status + Diagnostics.elapsed(started));
             throw error;
         }
     }

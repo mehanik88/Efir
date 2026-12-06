@@ -10,8 +10,8 @@ android {
         applicationId 'ru.mehanik88.efir'
         minSdk 28
         targetSdk 35
-        versionCode 31
-        versionName '1.3.25'
+        versionCode 32
+        versionName '1.3.26'
         resourceConfigurations += ["ru", "en"]
     }
 

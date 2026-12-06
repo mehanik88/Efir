@@ -6,6 +6,10 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
+import java.time.ZonedDateTime;
+import java.time.format.DateTimeFormatter;
+import java.time.format.DateTimeParseException;
+import java.util.concurrent.TimeUnit;
 import java.util.zip.GZIPInputStream;
 
 final class Network {
@@ -13,10 +17,26 @@ final class Network {
 
     static final class HttpError extends IOException {
         final int status;
+        final long retryAfter;
 
-        HttpError(int status) {
+        HttpError(int status, String retryAfter) {
             super("Источник вернул HTTP " + status + ".");
             this.status = status;
+            this.retryAfter = retryDelay(retryAfter);
+        }
+    }
+
+    private static long retryDelay(String value) {
+        if (value == null) return 0;
+        try {
+            return TimeUnit.SECONDS.toMillis(Math.max(0, Long.parseLong(value.trim())));
+        } catch (NumberFormatException ignored) {
+            try {
+                long time = ZonedDateTime.parse(value, DateTimeFormatter.RFC_1123_DATE_TIME).toInstant().toEpochMilli();
+                return Math.max(0, time - System.currentTimeMillis());
+            } catch (DateTimeParseException ignoredDate) {
+                return 0;
+            }
         }
     }
 
@@ -53,7 +73,7 @@ final class Network {
                     address = next;
                     continue;
                 }
-                if (status < 200 || status >= 300) throw new HttpError(status);
+                if (status < 200 || status >= 300) throw new HttpError(status, connection.getHeaderField("Retry-After"));
                 InputStream stream = decoded(connection.getInputStream(), limit);
                 success = true;
                 return new Response(connection, stream);
