@@ -51,6 +51,7 @@ import androidx.recyclerview.widget.ListAdapter;
 import androidx.recyclerview.widget.RecyclerView;
 
 import java.io.IOException;
+import java.io.InputStream;
 import java.net.SocketTimeoutException;
 import java.net.UnknownHostException;
 import java.time.Instant;
@@ -71,7 +72,7 @@ import static ru.mehanik88.efir.Ui.*;
 
 public class MainActivity extends Activity {
     static final int WATCH = 0, LIVE = 1, SOURCES = 2;
-    private static final int FILE_PICKER = 40, DIAGNOSTICS_PERMISSION = 41;
+    private static final int FILE_PICKER = 40, DIAGNOSTICS_PERMISSION = 41, TMDB_FILE_PICKER = 42;
     private static final int PAGE_SIZE = 30;
     private static final long PLAYLIST_RETRY_AGE = 4 * 3_600_000L;
     private static final long PLAYLIST_AGE = 12 * 3_600_000L;
@@ -86,6 +87,7 @@ public class MainActivity extends Activity {
     private static final String[] THEME_KEYS = {"day", "night", "system"};
     private static final String[] THEME_NAMES = {"Дневная", "Ночная", "Как в системе"};
     private final ExecutorService catalogWorker = Executors.newSingleThreadExecutor();
+    private final ExecutorService tmdbFileWorker = Executors.newSingleThreadExecutor();
     private final Handler handler = new Handler(Looper.getMainLooper());
     private Posters posters, channelLogos;
     private static final long METADATA_REFRESH_DELAY = 900L;
@@ -93,6 +95,7 @@ public class MainActivity extends Activity {
     private final Runnable metadataRefresh = this::refreshMetadata;
     private final Runnable visibleArtwork = this::requestVisibleArtwork;
     private boolean metadataRefreshQueued;
+    private boolean tmdbImporting;
     private long lastRemoteInput;
     private Airing.Entry openBroadcast;
     private Runnable refreshBroadcastRatings;
@@ -398,6 +401,7 @@ public class MainActivity extends Activity {
         store.removeGuideListener(onGuideChanged);
         handler.removeCallbacksAndMessages(null);
         catalogWorker.shutdownNow();
+        tmdbFileWorker.shutdownNow();
         posters.close();
         channelLogos.close();
         filmCatalog.release(onMetadataChanged);
@@ -1825,9 +1829,10 @@ public class MainActivity extends Activity {
     }
 
     private void showTmdbSettings() {
+        if (tmdbImporting) return;
         LinearLayout form = column(this);
         padding(form, 20, 12, 20, 8);
-        form.addView(text(this, "Вставьте API Read Access Token из настроек своего аккаунта TMDB.",
+        form.addView(text(this, "Вставьте API Read Access Token из настроек TMDB или выберите TXT-файл с токеном.",
                 14, SECONDARY, 400), MATCH, WRAP);
         gap(form, 8);
         EditText token = field("API Read Access Token");
@@ -1838,9 +1843,13 @@ public class MainActivity extends Activity {
                 .setNegativeButton("Отмена", null).setPositiveButton("Сохранить", null);
         if (!store.tmdbToken().isEmpty()) builder.setNeutralButton("Отключить", (dialog, button) -> saveTmdbToken(""));
         AlertDialog settings = builder.create();
+        gap(form, 8);
+        form.addView(action("Загрузить из TXT", "file", false, () -> {
+            if (pickDocument(TMDB_FILE_PICKER, "text/plain")) settings.dismiss();
+        }), MATCH, dp(this, 46));
         settings.setOnShowListener(dialog -> settings.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(view -> {
-            String entered = token.getText().toString().trim();
-            if (!entered.matches("[A-Za-z0-9._~-]{60,4096}")) {
+            String entered = TmdbToken.parse(token.getText().toString());
+            if (entered.isEmpty()) {
                 token.setError("Нужен API Read Access Token");
                 return;
             }
@@ -1848,6 +1857,35 @@ public class MainActivity extends Activity {
             settings.dismiss();
         }));
         settings.show();
+    }
+
+    private void importTmdbToken(Uri uri) {
+        if (tmdbImporting) return;
+        tmdbImporting = true;
+        tmdbFileWorker.execute(() -> {
+            String token;
+            try (InputStream input = getContentResolver().openInputStream(uri)) {
+                if (input == null) throw new IOException("Unable to open document");
+                token = TmdbToken.fromFile(input);
+            } catch (IOException | SecurityException | IllegalArgumentException error) {
+                handler.post(() -> finishTmdbImport(null));
+                return;
+            }
+            handler.post(() -> finishTmdbImport(token));
+        });
+    }
+
+    private void finishTmdbImport(String token) {
+        if (isFinishing() || isDestroyed()) return;
+        tmdbImporting = false;
+        if (token == null) {
+            Toast.makeText(this, "Не удалось прочитать TXT-файл.", Toast.LENGTH_LONG).show();
+        } else if (token.isEmpty()) {
+            Toast.makeText(this, "В TXT-файле должен быть только API Read Access Token TMDB.", Toast.LENGTH_LONG).show();
+        } else {
+            saveTmdbToken(token);
+            Toast.makeText(this, "Токен TMDB сохранён.", Toast.LENGTH_SHORT).show();
+        }
     }
 
     private void saveTmdbToken(String token) {
@@ -2007,19 +2045,29 @@ public class MainActivity extends Activity {
     }
 
     private void chooseFile() {
-        if (catalogWorking) return;
-        Intent picker = new Intent(Intent.ACTION_OPEN_DOCUMENT).setType("*/*").addCategory(Intent.CATEGORY_OPENABLE);
+        if (!catalogWorking) pickDocument(FILE_PICKER, "*/*");
+    }
+
+    private boolean pickDocument(int requestCode, String mimeType) {
+        Intent picker = new Intent(Intent.ACTION_OPEN_DOCUMENT).setType(mimeType).addCategory(Intent.CATEGORY_OPENABLE);
         try {
-            startActivityForResult(picker, FILE_PICKER);
+            startActivityForResult(picker, requestCode);
+            return true;
         } catch (android.content.ActivityNotFoundException ignored) {
             Toast.makeText(this, "На устройстве нет приложения для выбора файлов.", Toast.LENGTH_LONG).show();
+            return false;
         }
     }
 
     @Override protected void onActivityResult(int requestCode, int resultCode, Intent result) {
         super.onActivityResult(requestCode, resultCode, result);
-        if (requestCode != FILE_PICKER || resultCode != RESULT_OK || result == null || result.getData() == null || catalogWorking) return;
+        if (resultCode != RESULT_OK || result == null || result.getData() == null) return;
         Uri uri = result.getData();
+        if (requestCode == TMDB_FILE_PICKER) {
+            importTmdbToken(uri);
+            return;
+        }
+        if (requestCode != FILE_PICKER || catalogWorking) return;
         Store.Source previous = savedSource;
         selectTab(SOURCES);
         catalogWorking = true;
