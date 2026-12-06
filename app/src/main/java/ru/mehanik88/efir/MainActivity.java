@@ -1812,6 +1812,8 @@ public class MainActivity extends Activity {
             content.addView(tmdb, dp(this, 90), dp(this, 24));
             content.addView(text(this, "This product uses the TMDB API but is not endorsed or certified by TMDB.",
                     12, SECONDARY, 400), MATCH, WRAP);
+            String status = filmCatalog.tmdbStatus();
+            if (!status.isEmpty()) content.addView(text(this, status, 13, SECONDARY, 500), MATCH, WRAP);
         }
         gap(content, 22);
         panelTitle("IMDb и диагностика", "file");

@@ -20,6 +20,7 @@ import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
 import java.util.HashMap;
@@ -58,6 +59,8 @@ final class FilmCatalog {
     private final FilmIndex index;
     private final Store store;
     private volatile long tmdbRetryAt, tvmazeRetryAt;
+    private volatile String tmdbProblem = "";
+    private int tmdbFailures;
     private final RatingHistory history;
     private static final ExecutorService HISTORY_WORKER = Executors.newSingleThreadExecutor();
     private Map<String, Airing.Info> airing = new LinkedHashMap<>();
@@ -77,6 +80,7 @@ final class FilmCatalog {
     private final ExecutorService widgets = Executors.newFixedThreadPool(5);
     private final ExecutorService ratings = Executors.newSingleThreadExecutor();
     private final ExecutorService titleWorker = Executors.newSingleThreadExecutor();
+    private final ExecutorService titleBatches = Executors.newSingleThreadExecutor();
     private final ExecutorService indexRefresh = Executors.newSingleThreadExecutor();
     private final ExecutorService rutubeWorker = Executors.newSingleThreadExecutor();
     private final Set<String> pendingRutube = new HashSet<>();
@@ -86,6 +90,7 @@ final class FilmCatalog {
     private final Set<String> pending = new HashSet<>();
     private final Set<String> localPending = new HashSet<>(), titlePending = new HashSet<>();
     private final Set<String> localChecked = new HashSet<>(), titleChecked = new HashSet<>();
+    private final Set<String> imdbSettled = new HashSet<>(), kpSettled = new HashSet<>();
     private final LruCache<String, Airing.Info> indexMatches = new LruCache<>(2048);
     private final LruCache<String, Long> titleRetry = new LruCache<>(2048);
     private long nextTitleBatch, imdbRetry;
@@ -246,6 +251,8 @@ final class FilmCatalog {
         savedRatings.keySet().retainAll(current.keySet());
         localChecked.retainAll(current.keySet());
         titleChecked.retainAll(current.keySet());
+        imdbSettled.retainAll(current.keySet());
+        kpSettled.retainAll(current.keySet());
         Map<String, Airing.Info> added = new LinkedHashMap<>();
         current.forEach((key, info) -> {
             if (ratingQueue.containsKey(key)) ratingQueue.put(key, info);
@@ -285,13 +292,13 @@ final class FilmCatalog {
 
     private synchronized void resetTmdbPause() {
         tmdbRetryAt = 0;
+        tmdbProblem = "";
+        tmdbFailures = 0;
     }
 
     void metadataSettingsChanged() {
         resetTmdbPause();
-        tmdbResults.snapshot().forEach((key, result) -> {
-            if (result.retry) tmdbResults.remove(key);
-        });
+        imdbSettled.clear();
         airing.forEach((key, original) -> {
             Airing.Info info = enrich(original);
             if (!loadingRatings.contains(key) && (info.imdb == 0 || info.kp == 0)) ratingQueue.putIfAbsent(key, original);
@@ -346,7 +353,7 @@ final class FilmCatalog {
         if (closed || ratingQueue.isEmpty()) return;
         long now = System.currentTimeMillis();
         lastRatingWork = now;
-        Map<String, Airing.Info> local = new LinkedHashMap<>(), remote = new LinkedHashMap<>();
+        Map<String, Airing.Info> local = new LinkedHashMap<>(), remote = new LinkedHashMap<>(), facts = new LinkedHashMap<>();
         Map<String, RatingHistory.Result> changes = new LinkedHashMap<>();
         java.util.Iterator<Map.Entry<String, Airing.Info>> it = ratingQueue.entrySet().iterator();
         while (it.hasNext()) {
@@ -357,7 +364,7 @@ final class FilmCatalog {
             boolean previouslyComplete = previous != null && previous.complete;
             boolean complete = previouslyComplete
                     ? revisitMissingRatings(key, original, info, now, local)
-                    : processRating(key, original, info, now, local, remote);
+                    : processRating(key, original, info, now, local, remote, facts);
             if ((complete && !previouslyComplete) || hasProgress(original, info, previous)) {
                 Airing.Info scores = metadata(info.kind, "", "", 0, info.imdbId, info.kpId, "").withRatings(info.imdb, info.kp);
                 RatingHistory.Result result = new RatingHistory.Result(scores, complete || previouslyComplete);
@@ -372,6 +379,8 @@ final class FilmCatalog {
         }
         queueLocalTitles(local);
         queueNetworkTitles(remote, now);
+        // Give batches the Wikimedia slot first. One detailed query can make several calls.
+        if (remote.isEmpty() && titlePending.isEmpty()) facts.forEach((key, info) -> queueFacts(key, info, now));
         if (ratingQueue.isEmpty()) {
             main.removeCallbacks(ratingWork);
             nextRatingWork = 0;
@@ -396,26 +405,31 @@ final class FilmCatalog {
         if (widget != null && widget.retry) retryAt(widget.expires, now);
         boolean widgetDone = info.kpId.isEmpty() || widget != null && !widget.retry && !pendingWidgets.contains(info.kpId);
         boolean kpDone = info.kp > 0 || widgetDone && rutubeRatingChecked(original, now);
+        markSettled(kpSettled, key, kpDone);
         if (info.imdb > 0) return kpDone;
         if (!info.imdbId.isEmpty() && !imdbMisses.contains(info.imdbId) && imdbRetry <= now) return false;
         Cached alternate = queueArtwork(original, info, now, true);
         if (alternate != null && alternate.retry) retryAt(alternate.expires, now);
         if (imdbRetry > now) retryAt(imdbRetry, now);
-        return kpDone && alternate != null && !alternate.retry && (info.imdbId.isEmpty() || imdbMisses.contains(info.imdbId));
+        boolean imdbDone = alternate != null && !alternate.retry && (info.imdbId.isEmpty() || imdbMisses.contains(info.imdbId));
+        markSettled(imdbSettled, key, imdbDone);
+        return kpDone && imdbDone;
     }
 
     private boolean processRating(String key, Airing.Info original, Airing.Info info, long now,
-                                  Map<String, Airing.Info> local, Map<String, Airing.Info> remote) {
+                                  Map<String, Airing.Info> local, Map<String, Airing.Info> remote,
+                                  Map<String, Airing.Info> details) {
         if (info.imdb > 0 && info.kp > 0) return true;
         queueRatings(info, now);
         boolean needIds = missingIdentity(info);
         boolean idsChecked = !needIds;
         if (needIds) {
             queueTitleCandidate(key, info, now, local, remote);
-            if (localChecked.contains(key) && !titlePending.contains(key)) {
+            if (localChecked.contains(key) && (titleChecked.contains(key) || titleRetry.get(key) != null)
+                    && !titlePending.contains(key)) {
                 Cached facts = found.get(key);
                 if (facts != null && facts.retry) retryAt(facts.expires, now);
-                if (facts == null || facts.retry) queueFacts(key, info, now);
+                if (facts == null || facts.retry) details.put(key, info);
                 idsChecked = titleChecked.contains(key) && facts != null && !facts.retry && !pending.contains(key);
             }
         }
@@ -425,6 +439,7 @@ final class FilmCatalog {
         boolean rutubeDone = info.kp > 0 || !widgetDone
                 || info.kpId.isEmpty() && !localChecked.contains(key) || rutubeRatingChecked(original, now);
         boolean kpDone = info.kp > 0 || (info.kpId.isEmpty() ? idsChecked : widgetDone) && rutubeDone;
+        markSettled(kpSettled, key, kpDone);
         if (info.imdb > 0) return kpDone;
         if (imdbRetry > now && !info.imdbId.isEmpty()) retryAt(imdbRetry, now);
         boolean imdbIndexed = info.imdbId.isEmpty() ? idsChecked : imdbMisses.contains(info.imdbId);
@@ -435,7 +450,14 @@ final class FilmCatalog {
             if (alternate != null && alternate.retry) retryAt(alternate.expires, now);
             alternateDone = alternate != null && !alternate.retry;
         }
-        return kpDone && widgetDone && imdbIndexed && alternateDone;
+        boolean imdbDone = imdbIndexed && alternateDone && (info.kpId.isEmpty() || widgetDone);
+        markSettled(imdbSettled, key, imdbDone);
+        return kpDone && imdbDone;
+    }
+
+    private static void markSettled(Set<String> settled, String key, boolean done) {
+        if (done) settled.add(key);
+        else settled.remove(key);
     }
 
     private static boolean missingIdentity(Airing.Info info) {
@@ -461,6 +483,8 @@ final class FilmCatalog {
         airing.forEach((key, original) -> {
             if (missingIdentity(enrich(original))) {
                 localChecked.remove(key);
+                imdbSettled.remove(key);
+                kpSettled.remove(key);
                 if (!loadingRatings.contains(key)) ratingQueue.putIfAbsent(key, original);
             }
         });
@@ -475,6 +499,11 @@ final class FilmCatalog {
                                      Map<String, Airing.Info> remote) {
         if (!localChecked.contains(key)) {
             if (!localPending.contains(key)) local.put(key, info);
+            return;
+        }
+        int titleLength = queryTitle(info).trim().length();
+        if (titleLength < 2 || titleLength > 150) {
+            titleChecked.add(key);
             return;
         }
         Long retry = titleRetry.get(key);
@@ -516,19 +545,20 @@ final class FilmCatalog {
         String language = titleLanguage(candidates.get(firstKey));
         boolean firstAttempt = titleRetry.get(firstKey) == null;
         Map<String, Airing.Info> batch = new LinkedHashMap<>();
-        int encodedLength = 0;
+        int encodedLength = 0, nameCount = 0;
         for (Map.Entry<String, Airing.Info> entry : candidates.entrySet()) {
             if (firstAttempt && titleRetry.get(entry.getKey()) != null) continue;
             Airing.Info info = entry.getValue();
             if (!titleLanguage(info).equals(language)) continue;
-            int candidateLength = (Uri.encode(queryTitle(info)).length() + 100) * (language.equals("ru") ? 3 : 2);
-            if (!batch.isEmpty() && encodedLength + candidateLength > 4_000) break;
+            List<String> names = wikiTitles(info, language);
+            int candidateLength = Uri.encode(String.join("|", names)).length() + 3;
+            if (!batch.isEmpty() && (encodedLength + candidateLength > 6_000 || nameCount + names.size() > 50)) break;
             batch.put(entry.getKey(), info);
             encodedLength += candidateLength;
-            if (batch.size() == 12) break;
+            nameCount += names.size();
         }
         titlePending.addAll(batch.keySet());
-        titleWorker.execute(() -> {
+        titleBatches.execute(() -> {
             long started = System.nanoTime();
             Map<String, Airing.Info> result = new LinkedHashMap<>();
             boolean unavailable = false;
@@ -573,20 +603,13 @@ final class FilmCatalog {
     }
 
     private static String queryTitle(Airing.Info info) {
-        return info.originalTitle.isEmpty() ? info.name : info.originalTitle;
+        return info.originalTitle.isEmpty() || CYRILLIC.matcher(info.name).find() ? info.name : info.originalTitle;
     }
 
     private Map<String, Airing.Info> networkTitles(Map<String, Airing.Info> batch, String language)
             throws IOException, JSONException {
         Set<String> names = new java.util.LinkedHashSet<>();
-        batch.values().forEach(info -> {
-            String title = queryTitle(info).replace('|', ' ').trim();
-            names.add(title);
-            if (language.equals("ru")) {
-                names.add(title + (info.kind == Airing.Kind.SERIES ? " (телесериал)" : " (фильм)"));
-                names.add(title + (info.kind == Airing.Kind.SERIES ? " (мультсериал)" : " (мультфильм)"));
-            } else names.add(title + (info.kind == Airing.Kind.SERIES ? " (TV series)" : " (film)"));
-        });
+        batch.values().forEach(info -> names.addAll(wikiTitles(info, language)));
         String site = language + "wiki";
         JSONObject response = json("https://www.wikidata.org/w/api.php?action=wbgetentities&redirects=yes&format=json"
                 + "&props=claims%7Csitelinks&sites=" + site + "&sitefilter=" + site + "&titles=" + Uri.encode(String.join("|", names)));
@@ -608,6 +631,21 @@ final class FilmCatalog {
         return result;
     }
 
+    private static List<String> wikiTitles(Airing.Info info, String language) {
+        String title = queryTitle(info).replace('|', ' ').trim();
+        boolean series = info.kind == Airing.Kind.SERIES;
+        boolean russian = language.equals("ru");
+        String type = russian ? (series ? "телесериал" : "фильм") : (series ? "TV series" : "film");
+        List<String> names = new ArrayList<>();
+        names.add(title);
+        names.add(title + " (" + type + ")");
+        if (russian) names.add(title + (series ? " (мультсериал)" : " (мультфильм)"));
+        if (info.year > 0) {
+            names.add(title + (russian ? " (" + type + ", " + info.year : " (" + info.year + " " + type) + ")");
+        }
+        return names;
+    }
+
     private static Airing.Info matchTitle(JSONObject entity, String site, Airing.Info wanted) {
         if (entity == null || entity.has("missing")) return null;
         JSONObject claims = entity.optJSONObject("claims"), links = entity.optJSONObject("sitelinks");
@@ -626,15 +664,10 @@ final class FilmCatalog {
             if (type != null && allowedTypes.contains(type.optString("id"))) kindMatches = true;
         }
         if (!kindMatches) return null;
-        JSONArray dates = claims.optJSONArray("P577");
         if (wanted.year > 0) {
-            boolean yearMatches = false;
-            for (int i = 0; dates != null && i < dates.length(); i++) {
-                JSONObject value = statementValue(dates.optJSONObject(i));
-                JSONObject date = value == null ? null : value.optJSONObject("value");
-                if (date != null && Airing.year(date.optString("time").replaceFirst("^\\+", "")) == wanted.year) yearMatches = true;
-            }
-            if (!yearMatches) return null;
+            JSONArray dates = wanted.kind == Airing.Kind.SERIES ? claims.optJSONArray("P580") : null;
+            if (dates == null || dates.length() == 0) dates = claims.optJSONArray("P577");
+            if (!matchingYear(dates, wanted.year)) return null;
         }
         String imdb = Airing.imdbId(claim(claims, "P345"));
         String kp = Airing.kpId(claim(claims, "P2603"));
@@ -642,6 +675,17 @@ final class FilmCatalog {
         if (!imdb.isEmpty() && !wanted.imdbId.isEmpty() && !imdb.equals(wanted.imdbId)
                 || !kp.isEmpty() && !wanted.kpId.isEmpty() && !kp.equals(wanted.kpId)) return null;
         return wanted.withIds(imdb.isEmpty() ? wanted.imdbId : imdb, kp.isEmpty() ? wanted.kpId : kp);
+    }
+
+    private static boolean matchingYear(JSONArray dates, int year) {
+        for (int i = 0; dates != null && i < dates.length(); i++) {
+            JSONObject row = dates.optJSONObject(i);
+            if (row == null || "deprecated".equals(row.optString("rank"))) continue;
+            JSONObject value = statementValue(row);
+            JSONObject date = value == null ? null : value.optJSONObject("value");
+            if (date != null && Airing.year(date.optString("time").replaceFirst("^\\+", "")) == year) return true;
+        }
+        return false;
     }
 
     private static JSONObject statementValue(JSONObject statement) {
@@ -658,7 +702,10 @@ final class FilmCatalog {
         if (loadingRatings.contains(key)) return RatingState.QUEUED;
         if (!ratingQueue.containsKey(key)) return RatingState.MISSING;
         boolean imdb = source == Airing.Sort.IMDB;
-        if (localPending.contains(key) || titlePending.contains(key) || pending.contains(key) || pendingWidgets.contains(info.kpId)
+        if ((imdb ? imdbSettled : kpSettled).contains(key)) return RatingState.MISSING;
+        String externalId = imdb ? info.imdbId : info.kpId;
+        if (externalId.isEmpty() && (localPending.contains(key) || titlePending.contains(key) || pending.contains(key))
+                || pendingWidgets.contains(info.kpId)
                 || imdb && (pendingArtwork.contains(key) || pendingTmdb.contains(key) || checkingImdb.contains(info.imdbId))
                 || !imdb && pendingRutube.contains(rutubeKey(entry.original, ""))) return RatingState.ACTIVE;
         if (imdb && imdbRetry > now && !info.imdbId.isEmpty() && !imdbMisses.contains(info.imdbId)) return RatingState.UNAVAILABLE;
@@ -683,7 +730,9 @@ final class FilmCatalog {
             if (facts != null && facts.retry && facts.expires > now) next = Math.min(next, facts.expires);
         }
         Scores widget = widgetScores.get(info.kpId);
-        if (widget != null && widget.retry && widget.expires > now) next = Math.min(next, widget.expires);
+        if (widget != null && widget.retry && widget.expires > now && (!imdb || info.imdbId.isEmpty())) {
+            next = Math.min(next, widget.expires);
+        }
         if (!imdb && info.kp == 0) {
             Cached rutube = rutubeResults.get(rutubeKey(key, ""));
             if (rutube == null && rutubeBlockedUntil > now) next = Math.min(next, rutubeBlockedUntil);
@@ -691,12 +740,15 @@ final class FilmCatalog {
         }
         if (imdb) {
             if (imdbRetry > now && !info.imdbId.isEmpty() && !imdbMisses.contains(info.imdbId)) next = Math.min(next, imdbRetry);
-            if (info.imdbId.isEmpty() && !store.tmdbToken().isEmpty()) {
-                if (tmdbRetryAt > now) next = Math.min(next, tmdbRetryAt);
-                Cached tmdb = tmdbResults.get(key);
-                if (tmdb != null && tmdb.retry && tmdb.expires > now) next = Math.min(next, tmdb.expires);
-            }
             Cached art = alternatives.get(key);
+            Cached facts = found.get(key);
+            RatingHistory.Result saved = savedRatings.get(key);
+            boolean wikimediaDone = titleChecked.contains(key) && facts != null && !facts.retry;
+            long tmdbPause = tmdbRetryAt;
+            if (info.imdbId.isEmpty() && tmdbPause > now && !store.tmdbToken().isEmpty()
+                    && (wikimediaDone || saved != null && saved.complete) && art != null && !art.retry && art.expires > now) {
+                next = Math.min(next, tmdbPause);
+            }
             if (art != null && art.retry && art.expires > now) next = Math.min(next, art.expires);
         }
         return next;
@@ -814,9 +866,10 @@ final class FilmCatalog {
         boolean registered = !combined.imdbId.isEmpty();
         Cached tmdb = null;
         String token = store.tmdbToken();
-        if (!token.isEmpty() && (!registered || visible)) {
+        int titleLength = combined.name.trim().length();
+        boolean useTmdb = !token.isEmpty() && (registered ? visible : titleLength >= 2 && titleLength <= 150);
+        if (useTmdb) {
             tmdb = queueTmdb(key, combined, token, now);
-            if (tmdb == null && !registered) return null;
             if (tmdb != null && tmdb.retry) retryAt(tmdb.expires, now);
         }
         Cached facts = found.get(key);
@@ -826,7 +879,7 @@ final class FilmCatalog {
         String route = (registered ? "art\n" : "art-imdb\n") + key + "\n" + combined.imdbId + "\n" + alias + "\n" + useCinemeta;
         Cached previous = alternatives.get(key);
         if (previous != null && route.equals(previous.alias) && previous.expires > now) {
-            return !registered && tmdb != null && tmdb.retry && !previous.retry ? tmdb : previous;
+            return !registered && useTmdb && !previous.retry && (tmdb == null || tmdb.retry) ? tmdb : previous;
         }
         if (pendingArtwork.size() >= (visible ? 9 : 6) || !pendingArtwork.add(key)) return null;
         artwork.execute(() -> {
@@ -865,7 +918,8 @@ final class FilmCatalog {
                 && (previous.alias.equals(imdb) || !imdb.isEmpty() && imdb.equals(previous.info.imdbId))) return previous;
         long blocked = tmdbRetryAt;
         if (blocked > now) return new Cached(metadata(info.kind, "", "", 0, "", "", ""), imdb, blocked, true);
-        if (pendingTmdb.size() >= TMDB_CONCURRENCY || !pendingTmdb.add(key)) return null;
+        int concurrency = tmdbProblem.isEmpty() ? TMDB_CONCURRENCY : 1;
+        if (pendingTmdb.size() >= concurrency || !pendingTmdb.add(key)) return null;
         tmdbWorker.execute(() -> {
             String cacheKey = "tmdb\n" + key + "\n" + imdb;
             Cached result = readCached(cacheKey, info.kind);
@@ -873,6 +927,7 @@ final class FilmCatalog {
                 long started = System.nanoTime();
                 LookupAttempt attempt = new LookupAttempt();
                 Airing.Info match = findTmdb(info, token, attempt);
+                if (!attempt.retry) tmdbRecovered(token);
                 long age = attempt.retry ? RETRY_DELAY : match.imdbId.isEmpty() ? 24 * HOUR : TMDB_CACHE_AGE;
                 long expires = Math.max(after(System.currentTimeMillis(), age), attempt.retryAfter);
                 result = new Cached(match, imdb, expires, attempt.retry);
@@ -884,7 +939,7 @@ final class FilmCatalog {
             main.post(() -> {
                 if (closed) return;
                 pendingTmdb.remove(key);
-                if (!value.retry || token.equals(store.tmdbToken())) tmdbResults.put(key, value);
+                if (!value.retry) tmdbResults.put(key, value);
                 ratingChanged();
             });
         });
@@ -962,6 +1017,7 @@ final class FilmCatalog {
         widgets.shutdownNow();
         ratings.shutdownNow();
         titleWorker.shutdownNow();
+        titleBatches.shutdownNow();
         indexRefresh.shutdownNow();
         rutubeWorker.shutdownNow();
         HISTORY_WORKER.execute(history::close);
@@ -1173,22 +1229,40 @@ final class FilmCatalog {
             String imdb = Airing.imdbId(tmdbJson(type + "/" + result.optInt("id") + "/external_ids", token).optString("imdb_id"));
             return TmdbMetadata.info(result, original.kind, imdb);
         } catch (IOException | JSONException error) {
-            if (error instanceof Network.HttpError) {
-                Network.HttpError http = (Network.HttpError) error;
-                if (http.status == 401 || http.status == 403 || http.status == 429) {
-                    pauseTmdb(token, http.retryAfter);
-                    attempt.retryAfter = tmdbRetryAt;
-                }
-            }
             attempt.failed(error);
+            if (attempt.retry && !Thread.currentThread().isInterrupted()) attempt.retryAfter = pauseTmdb(token, error);
             return empty;
         }
     }
 
-    private synchronized void pauseTmdb(String token, long retryAfter) {
-        if (token.equals(store.tmdbToken())) {
-            tmdbRetryAt = Math.max(tmdbRetryAt, after(System.currentTimeMillis(), Math.max(RETRY_DELAY, retryAfter)));
+    private synchronized long pauseTmdb(String token, Exception error) {
+        if (!token.equals(store.tmdbToken())) return 0;
+        long now = System.currentTimeMillis();
+        if (tmdbRetryAt > now) return tmdbRetryAt;
+        Network.HttpError http = error instanceof Network.HttpError ? (Network.HttpError) error : null;
+        long delay = 30_000L << Math.min(tmdbFailures++, 4);
+        if (http != null && (http.status == 401 || http.status == 403)) delay = 15 * 60_000L;
+        if (http != null && http.status == 429) delay = Math.max(RETRY_DELAY, delay);
+        if (http != null) delay = Math.max(delay, http.retryAfter);
+        tmdbProblem = http == null ? error.getClass().getSimpleName() : "http_" + http.status;
+        tmdbRetryAt = after(now, delay);
+        Diagnostics.log(context, "metadata_pause", "source=tmdb status=" + tmdbProblem + " retry_s=" + delay / 1000);
+        return tmdbRetryAt;
+    }
+
+    private synchronized void tmdbRecovered(String token) {
+        if (!tmdbProblem.isEmpty() && token.equals(store.tmdbToken()) && tmdbRetryAt <= System.currentTimeMillis()) {
+            resetTmdbPause();
+            Diagnostics.log(context, "metadata_recovered", "source=tmdb");
         }
+    }
+
+    String tmdbStatus() {
+        String problem = tmdbProblem;
+        if (problem.isEmpty()) return "";
+        if (problem.equals("http_401") || problem.equals("http_403")) return "TMDB отклоняет доступ. Проверьте API Read Access Token.";
+        if (problem.equals("http_429")) return "TMDB ограничил частоту запросов. Поиск продолжается по другим источникам.";
+        return "TMDB временно недоступен. Поиск продолжается по другим источникам.";
     }
 
     private JSONObject tmdbJson(String path, String token) throws IOException, JSONException {
