@@ -48,7 +48,7 @@ final class LiveBrowser {
         return result;
     }
 
-    static String channelKey(Playlist.Entry channel) { return Guide.key(channel) + "\n" + channel.group; }
+    static String channelKey(Playlist.Entry channel) { return channel.channelKey(); }
 
     private final Context context;
     private final Posters channelLogos;
@@ -94,9 +94,18 @@ final class LiveBrowser {
             previewChannel(position, selectChannel);
             if (playOnTouch || !channelRows.list.isInTouchMode()) play.accept(channelRows.getItem(position));
         });
+        groupRows.list.setId(View.generateViewId());
+        channelRows.list.setId(View.generateViewId());
+        channelRows.list.setNextFocusLeftId(groupRows.list.getId());
+        groupRows.list.setNextFocusRightId(channelRows.list.getId());
         channelRows.list.setOnKeyListener((view, keyCode, event) -> {
+            if (event.getAction() != KeyEvent.ACTION_DOWN) return false;
+            if (keyCode == KeyEvent.KEYCODE_DPAD_LEFT && groupRows.getCount() > 0) {
+                if (groupRows.list.requestFocus() && groupRows.selected >= 0) groupRows.list.setSelection(groupRows.selected);
+                return true;
+            }
             int count = channelRows.getCount();
-            if (event.getAction() != KeyEvent.ACTION_DOWN || count < 2) return false;
+            if (count < 2) return false;
             int position = channelRows.list.getSelectedItemPosition();
             if (keyCode == KeyEvent.KEYCODE_DPAD_DOWN && position == count - 1) {
                 channelRows.list.setSelection(0);

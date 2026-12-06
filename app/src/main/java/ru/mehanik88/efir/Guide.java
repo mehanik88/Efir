@@ -119,17 +119,33 @@ final class Guide {
     }
 
     String logo(Playlist.Entry channel) {
-        ChannelInfo info = channelInfo.get(key(channel));
+        ChannelInfo info = channelInfo(channel);
         return info == null ? "" : info.logo;
     }
 
     String description(Playlist.Entry channel) {
-        ChannelInfo info = channelInfo.get(key(channel));
+        ChannelInfo info = channelInfo(channel);
         return info == null || info.description.isEmpty() ? channel.description : info.description;
     }
 
+    private ChannelInfo channelInfo(Playlist.Entry channel) {
+        ChannelInfo info = channelInfo.get(key(channel));
+        for (Playlist.Entry alternate : channel.lowerQuality) {
+            ChannelInfo fallback = channelInfo.get(key(alternate));
+            if (fallback != null) info = info == null ? fallback : info.fill(fallback);
+            if (info != null && !info.logo.isEmpty() && !info.description.isEmpty()) break;
+        }
+        return info;
+    }
+
     List<Programme> schedule(Playlist.Entry channel) {
-        return schedules.getOrDefault(key(channel), Collections.emptyList());
+        List<Programme> primary = schedules.get(key(channel));
+        if (primary != null && !primary.isEmpty()) return primary;
+        for (Playlist.Entry alternate : channel.lowerQuality) {
+            List<Programme> fallback = schedules.get(key(alternate));
+            if (fallback != null && !fallback.isEmpty()) return fallback;
+        }
+        return Collections.emptyList();
     }
 
     Programme current(Playlist.Entry channel, long now) {
@@ -232,12 +248,10 @@ final class Guide {
         Set<String> wantedIds = new HashSet<>();
         Set<String> wantedNames = new HashSet<>(), wantedExactNames = new HashSet<>();
         for (Playlist.Entry channel : channels) {
-            String id = Playlist.searchKey(channel.id);
-            if (trustedId(id, trustNumericIds)) wantedIds.add(id);
-            if (!channel.tvName.isEmpty()) wantedNames.add(normalizeName(channel.tvName));
-            wantedNames.add(normalizeName(channel.title));
-            wantedExactNames.add(Playlist.searchKey(channel.tvName));
-            wantedExactNames.add(Playlist.searchKey(channel.title));
+            rememberGuideChannel(channel, wantedIds, wantedNames, wantedExactNames, trustNumericIds);
+            for (Playlist.Entry alternate : channel.lowerQuality) {
+                rememberGuideChannel(alternate, wantedIds, wantedNames, wantedExactNames, trustNumericIds);
+            }
         }
         wantedNames.remove("");
         wantedExactNames.remove("");
@@ -299,9 +313,9 @@ final class Guide {
         data.values().removeIf(List::isEmpty);
         Guide guide = new Guide();
         for (Playlist.Entry channel : channels) {
-            List<Programme> match = matchChannel(data, channel, trustNumericIds, exactAliases, aliases);
+            List<Programme> match = matchChannelVariants(data, channel, trustNumericIds, exactAliases, aliases);
             if (match != null) guide.schedules.put(key(channel), new ArrayList<>(match));
-            ChannelInfo info = matchChannel(metadata, channel, trustNumericIds, exactAliases, aliases);
+            ChannelInfo info = matchChannelVariants(metadata, channel, trustNumericIds, exactAliases, aliases);
             if (info != null) guide.channelInfo.put(key(channel), info);
         }
         return guide;
@@ -317,6 +331,27 @@ final class Guide {
             }
         }
         return text.toString().trim();
+    }
+
+    private static void rememberGuideChannel(Playlist.Entry channel, Set<String> ids, Set<String> names,
+                                             Set<String> exactNames, boolean trustNumericIds) {
+        String id = Playlist.searchKey(channel.id);
+        if (trustedId(id, trustNumericIds)) ids.add(id);
+        if (!channel.tvName.isEmpty()) names.add(normalizeName(channel.tvName));
+        names.add(normalizeName(channel.title));
+        exactNames.add(Playlist.searchKey(channel.tvName));
+        exactNames.add(Playlist.searchKey(channel.title));
+    }
+
+    private static <T> T matchChannelVariants(Map<String, T> data, Playlist.Entry channel, boolean trustNumericIds,
+                                              Map<String, String> exactAliases, Map<String, String> aliases) {
+        T match = matchChannel(data, channel, trustNumericIds, exactAliases, aliases);
+        if (match != null) return match;
+        for (Playlist.Entry alternate : channel.lowerQuality) {
+            match = matchChannel(data, alternate, trustNumericIds, exactAliases, aliases);
+            if (match != null) return match;
+        }
+        return null;
     }
 
     private static <T> T matchChannel(Map<String, T> data, Playlist.Entry channel, boolean trustNumericIds,

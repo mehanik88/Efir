@@ -576,7 +576,8 @@ public final class PlayerActivity extends Activity {
     }
 
     private int channelIndex(List<Playlist.Entry> channels) {
-        String current = extra("channel_key");
+        String key = extra("channel_key");
+        String current = catalog == null ? key : catalog.playlist.preferredChannelKey(key);
         int fallback = -1;
         for (int i = 0; i < channels.size(); i++) {
             Playlist.Entry entry = channels.get(i);

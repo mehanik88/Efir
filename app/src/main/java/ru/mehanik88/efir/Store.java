@@ -160,7 +160,7 @@ final class Store {
     Playlist.Entry lastChannel(Catalog catalog) {
         List<String> keys = recentChannelKeys(catalog.source.id);
         if (keys.isEmpty()) return null;
-        String lastKey = keys.get(0);
+        String lastKey = catalog.playlist.preferredChannelKey(keys.get(0));
         for (Playlist.Entry channel : catalog.playlist.channels) {
             if (lastKey.equals(LiveBrowser.channelKey(channel))) return channel;
         }
@@ -172,8 +172,8 @@ final class Store {
         for (Playlist.Entry channel : catalog.playlist.channels) byKey.putIfAbsent(LiveBrowser.channelKey(channel), channel);
         List<Playlist.Entry> recent = new ArrayList<>();
         for (String key : recentChannelKeys(catalog.source.id)) {
-            Playlist.Entry channel = byKey.get(key);
-            if (channel != null) recent.add(channel);
+            Playlist.Entry channel = byKey.get(catalog.playlist.preferredChannelKey(key));
+            if (channel != null && !recent.contains(channel)) recent.add(channel);
         }
         return recent;
     }

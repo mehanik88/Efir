@@ -1460,8 +1460,9 @@ public class MainActivity extends Activity {
         long now = System.currentTimeMillis();
         List<Playlist.Entry> channels = liveMatches(now);
         int selection = channels.isEmpty() ? -1 : 0;
-        for (int i = 0; liveChannel != null && i < channels.size(); i++) {
-            if (liveChannel.equals(LiveBrowser.channelKey(channels.get(i)))) { selection = i; break; }
+        String preferred = liveChannel == null ? null : catalog.playlist.preferredChannelKey(liveChannel);
+        for (int i = 0; preferred != null && i < channels.size(); i++) {
+            if (preferred.equals(LiveBrowser.channelKey(channels.get(i)))) { selection = i; break; }
         }
         liveBrowser.show(liveGroups, groupIndex, channels, selection, guide, now, guideWorking, !remoteLayout && !playbackMenu());
     }

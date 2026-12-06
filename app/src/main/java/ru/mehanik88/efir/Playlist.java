@@ -38,6 +38,7 @@ final class Playlist {
     final List<Entry> channels = new ArrayList<>();
     final Set<String> guides = new LinkedHashSet<>();
     private final Set<String> languages = new LinkedHashSet<>();
+    private final Map<String, Entry> channelReplacements = new HashMap<>();
     private int entryCount;
 
     static final class Entry {
@@ -58,6 +59,8 @@ final class Playlist {
         final int episode;
         final String searchText;
         final String guideKey;
+        final ChannelQuality quality;
+        List<Entry> lowerQuality = Collections.emptyList();
 
         Entry(String title, Map<String, String> attributes, String group, String logo, String url,
               String userAgent, String referer, Kind kind) {
@@ -89,7 +92,15 @@ final class Playlist {
             }
             searchText = searchKey(title + " " + tvName + " " + group);
             guideKey = kind == Kind.LIVE ? searchKey(id) + "\n" + searchKey(title) : "";
+            quality = kind == Kind.LIVE ? ChannelQuality.read(title, tvName, attributes) : null;
         }
+
+        String channelKey() { return guideKey + "\n" + group; }
+    }
+
+    String preferredChannelKey(String key) {
+        Entry replacement = channelReplacements.get(key);
+        return replacement == null ? key : replacement.channelKey();
     }
 
     int size() { return entryCount; }
@@ -195,6 +206,7 @@ final class Playlist {
             }
         }
         if (playlist.size() == 0) throw new IOException("В M3U нет записей с поддерживаемыми HTTP или HTTPS ссылками.");
+        ChannelQuality.hideLowerQuality(playlist.channels, playlist.channelReplacements);
         return playlist;
     }
 
