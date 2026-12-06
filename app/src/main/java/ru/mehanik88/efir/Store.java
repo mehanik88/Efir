@@ -129,6 +129,13 @@ final class Store {
         directory = this.context.getFilesDir();
     }
 
+    String tmdbToken() { return preferences.getString("tmdb_read_token", ""); }
+
+    void setTmdbToken(String token) {
+        if (token.isEmpty()) preferences.edit().remove("tmdb_read_token").apply();
+        else preferences.edit().putString("tmdb_read_token", token).apply();
+    }
+
     String theme() { return preferences.getString("theme", "night"); }
     int videoScale() { return preferences.getInt("video_scale", 0); }
     int airingTimeOrder() {

@@ -54,6 +54,8 @@ final class FilmCatalog {
     private final Context context;
     private final File cache;
     private final FilmIndex index;
+    private final Store store;
+    private volatile long tmdbRetryAt, tvmazeRetryAt;
     private final RatingHistory history;
     private static final ExecutorService HISTORY_WORKER = Executors.newSingleThreadExecutor();
     private Map<String, Airing.Info> airing = new LinkedHashMap<>();
@@ -162,6 +164,7 @@ final class FilmCatalog {
         this.context = context.getApplicationContext();
         cache = new File(this.context.getCacheDir(), "film-info");
         index = new FilmIndex(this.context);
+        store = new Store(this.context);
         history = new RatingHistory(this.context);
     }
 
@@ -267,12 +270,21 @@ final class FilmCatalog {
         if (!ratingQueue.isEmpty()) scheduleRatingWork(System.currentTimeMillis());
     }
 
+    void metadataSettingsChanged() {
+        tmdbRetryAt = 0;
+        airing.forEach((key, original) -> {
+            Airing.Info info = enrich(original);
+            if (!loadingRatings.contains(key) && (info.imdb == 0 || info.kp == 0)) ratingQueue.putIfAbsent(key, original);
+        });
+        ratingChanged();
+    }
+
     void requestArtwork(List<Airing.Entry> visible) {
         long now = System.currentTimeMillis();
         for (Airing.Entry entry : visible) {
             Airing.Info info = entry.info;
             String key = entry.original.lookupKey();
-            if (info.poster.isEmpty() || info.imdb == 0 && info.imdbId.isEmpty()) {
+            if (info.poster.isEmpty() || info.description.isEmpty() || info.imdb == 0 && info.imdbId.isEmpty()) {
                 queueArtwork(entry.original, info, now, info.imdb == 0, true);
             }
             if (info.poster.isEmpty() || info.description.isEmpty()) {
@@ -742,7 +754,8 @@ final class FilmCatalog {
         boolean registered = !combined.imdbId.isEmpty();
         Long cineRetryAt = rejected.get("cinemeta\n" + key);
         boolean useCinemeta = forRatings || cineRetryAt == null || cineRetryAt <= now;
-        String route = (registered ? "art\n" : "art-imdb\n") + key + "\n" + combined.imdbId + "\n" + alias + "\n" + useCinemeta;
+        String token = store.tmdbToken();
+        String route = (token.isEmpty() ? registered ? "art\n" : "art-imdb\n" : "art-tmdb\n") + key + "\n" + combined.imdbId + "\n" + alias + "\n" + useCinemeta;
         Cached previous = alternatives.get(key);
         if (previous != null && route.equals(previous.alias) && previous.expires > now) return previous;
         if (pendingArtwork.size() >= (visible ? 9 : 6) || !pendingArtwork.add(key)) return null;
@@ -751,7 +764,7 @@ final class FilmCatalog {
             Cached result = readCached(cacheKey, combined.kind);
             if (result == null) {
                 LookupAttempt attempt = new LookupAttempt();
-                Airing.Info candidate = alternateArt(combined, alias, useCinemeta, attempt, identified -> main.post(() -> {
+                Airing.Info candidate = alternateArt(combined, alias, useCinemeta, token, attempt, identified -> main.post(() -> {
                     if (closed) return;
                     Airing.Info known = indexMatches.get(key);
                     indexMatches.put(key, known == null ? identified : known.fill(identified));
@@ -760,7 +773,7 @@ final class FilmCatalog {
                 if (!registered) Diagnostics.log(context, "alternate_title", "result=" + (attempt.retry ? "unavailable"
                         : candidate.imdbId.isEmpty() ? "no_match" : "matched"));
                 long age = attempt.retry ? RETRY_DELAY : candidate.poster.isEmpty() && candidate.imdb == 0 ? HOUR : 24 * HOUR;
-                result = new Cached(candidate, route, System.currentTimeMillis() + age, attempt.retry);
+                result = new Cached(candidate, route, Math.max(System.currentTimeMillis() + age, attempt.retryAfter), attempt.retry);
                 if (!attempt.retry) writeCached(cacheKey, result);
             }
             Cached value = result;
@@ -989,9 +1002,15 @@ final class FilmCatalog {
         }
     }
 
-    private Airing.Info alternateArt(Airing.Info original, String alias, boolean useCinemeta, LookupAttempt attempt,
-                                    Consumer<Airing.Info> identified) {
+    private Airing.Info alternateArt(Airing.Info original, String alias, boolean useCinemeta, String token,
+                                    LookupAttempt attempt, Consumer<Airing.Info> identified) {
         Airing.Info movie = metadata(original.kind, "", "", 0, "", "", "");
+        if (!token.isEmpty()) movie = movie.fill(findTmdb(original, token, attempt));
+        if (original.imdbId.isEmpty() && !movie.imdbId.isEmpty()) {
+            identified.accept(movie);
+            original = original.withIds(movie.imdbId, original.kpId);
+        }
+        if (!movie.description.isEmpty() && !movie.poster.isEmpty() && !movie.imdbId.isEmpty()) return movie;
         if (original.imdbId.isEmpty()) {
             String id = findImdbSuggestion(original, alias, attempt);
             if (!id.isEmpty()) {
@@ -1007,17 +1026,74 @@ final class FilmCatalog {
                     String id = Airing.imdbId(item.optString("id"));
                     String poster = Playlist.resolve("", item.optString("poster"));
                     String description = shortDescription(item.optString("description", ""));
-                    movie = metadata(original.kind, description, poster, Airing.year(item.optString("releaseInfo")),
-                            id, "", "https://www.stremio.com/").withRatings(Airing.rating(item.optString("imdbRating")), 0).fill(movie);
-                    if (!poster.isEmpty()) return movie;
+                    movie = movie.fill(metadata(original.kind, description, poster, Airing.year(item.optString("releaseInfo")),
+                            id, "", "https://www.stremio.com/").withRatings(Airing.rating(item.optString("imdbRating")), 0));
+                    if (!movie.poster.isEmpty() && !movie.description.isEmpty()) return movie;
                 }
             } catch (IOException | JSONException error) { attempt.failed(error); }
         }
-        if (original.kind == Airing.Kind.SERIES) {
+        if (original.kind == Airing.Kind.SERIES && (!original.imdbId.isEmpty()
+                || !CYRILLIC.matcher(alias.isEmpty() ? original.name : alias).find())) {
+            if (tvmazeRetryAt > System.currentTimeMillis()) {
+                attempt.failed(new ProviderCoolingDown(tvmazeRetryAt));
+                return movie;
+            }
             try { return movie.fill(tvmaze(original, alias)); }
-            catch (IOException | JSONException error) { attempt.failed(error); }
+            catch (IOException | JSONException error) {
+                if (error instanceof java.net.SocketException || error instanceof java.net.SocketTimeoutException
+                        || error instanceof javax.net.ssl.SSLException || error instanceof Network.HttpError
+                        && ((Network.HttpError) error).status == 429) tvmazeRetryAt = System.currentTimeMillis() + RETRY_DELAY;
+                attempt.failed(error);
+            }
         }
         return movie;
+    }
+
+    private Airing.Info findTmdb(Airing.Info original, String token, LookupAttempt attempt) {
+        Airing.Info empty = metadata(original.kind, "", "", 0, "", "", "");
+        if (tmdbRetryAt > System.currentTimeMillis()) {
+            attempt.failed(new ProviderCoolingDown(tmdbRetryAt));
+            return empty;
+        }
+        boolean series = original.kind == Airing.Kind.SERIES;
+        String type = series ? "tv" : "movie";
+        try {
+            if (!original.imdbId.isEmpty()) {
+                JSONArray rows = tmdbJson("find/" + original.imdbId + "?external_source=imdb_id&language=ru-RU", token)
+                        .optJSONArray(series ? "tv_results" : "movie_results");
+                JSONObject result = rows != null && rows.length() == 1 ? rows.optJSONObject(0) : null;
+                return result == null ? empty : TmdbMetadata.info(result, original.kind, original.imdbId);
+            }
+            String name = original.name.trim();
+            if (name.length() < 2 || name.length() > 150) return empty;
+            String year = original.year == 0 ? "" : (series ? "&first_air_date_year=" : "&year=") + original.year;
+            JSONArray rows = tmdbJson("search/" + type + "?language=ru-RU&include_adult=false&query=" + Uri.encode(name) + year, token)
+                    .optJSONArray("results");
+            JSONObject result = TmdbMetadata.exact(rows, original, name);
+            if (result == null) return empty;
+            String imdb = Airing.imdbId(tmdbJson(type + "/" + result.optInt("id") + "/external_ids", token).optString("imdb_id"));
+            Diagnostics.log(context, "tmdb_title_match", "kind=" + original.kind + " imdb=" + !imdb.isEmpty());
+            return TmdbMetadata.info(result, original.kind, imdb);
+        } catch (IOException | JSONException error) {
+            if (error instanceof Network.HttpError) {
+                Network.HttpError http = (Network.HttpError) error;
+                if ((http.status == 401 || http.status == 403 || http.status == 429) && token.equals(store.tmdbToken())) {
+                    tmdbRetryAt = after(System.currentTimeMillis(), Math.max(RETRY_DELAY, http.retryAfter));
+                }
+            }
+            attempt.failed(error);
+            return empty;
+        }
+    }
+
+    private JSONObject tmdbJson(String path, String token) throws IOException, JSONException {
+        try (Network.Response response = Network.open("https://api.themoviedb.org/3/" + path,
+                2 * 1024 * 1024, 3500, "application/json", METADATA_AGENT, token)) {
+            return new JSONObject(readText(response.input, 2 * 1024 * 1024));
+        } catch (Network.HttpError error) {
+            Diagnostics.log(context, "metadata_request", "source=tmdb status=http_" + error.status);
+            throw error;
+        }
     }
 
     private String findImdbSuggestion(Airing.Info original, String alias, LookupAttempt attempt) {
@@ -1066,7 +1142,9 @@ final class FilmCatalog {
         if (!original.imdbId.isEmpty()) {
             try {
                 show = json("https://api.tvmaze.com/lookup/shows?imdb=" + original.imdbId);
-            } catch (IOException ignored) { }
+            } catch (Network.HttpError error) {
+                if (error.status != 404) throw error;
+            }
         }
         if (show == null) {
             String name = alias.isEmpty() ? original.name : alias;

@@ -105,8 +105,12 @@ final class FilmIndex {
 
     private static Airing.Info byName(SQLiteDatabase db, Airing.Info info, String name, String kind, String year) {
         String normalized = Airing.normalizedTitle(name);
-        return info.year == 0 ? titleQuery(db, info, "name = ? AND kind = ?", normalized, kind)
-                : titleQuery(db, info, "name = ? AND kind = ? AND year = ?", normalized, kind, year);
+        if (info.year == 0) return titleQuery(db, info, "name = ? AND kind = ?", normalized, kind);
+        Airing.Info dated = titleQuery(db, info, "name = ? AND kind = ? AND year = ?", normalized, kind, year);
+        if (dated != null) return dated;
+        return titleQuery(db, info, "name = ? AND kind = ? AND year = 0 AND NOT EXISTS "
+                        + "(SELECT 1 FROM titles t WHERE t.name = ? AND t.kind = ? AND t.year > 0)",
+                normalized, kind, normalized, kind);
     }
 
     private static Airing.Info titleQuery(SQLiteDatabase db, Airing.Info info, String filter, String... args) {

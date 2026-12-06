@@ -61,13 +61,23 @@ final class Network {
     }
 
     static Response open(String address, long limit, int timeout, String accept, String agent) throws IOException {
+        return open(address, limit, timeout, accept, agent, "");
+    }
+
+    static Response open(String address, long limit, int timeout, String accept, String agent, String bearer) throws IOException {
         for (int redirects = 0; redirects < 6; redirects++) {
-            HttpURLConnection connection = (HttpURLConnection) new URL(address).openConnection();
+            URL url = new URL(address);
+            if (!bearer.isEmpty() && (!"https".equals(url.getProtocol())
+                    || !"api.themoviedb.org".equalsIgnoreCase(url.getHost()) || url.getPort() != -1 && url.getPort() != 443)) {
+                throw new IOException("Unexpected metadata API address");
+            }
+            HttpURLConnection connection = (HttpURLConnection) url.openConnection();
             connection.setInstanceFollowRedirects(false);
             connection.setConnectTimeout(timeout);
             connection.setReadTimeout(timeout);
             connection.setRequestProperty("User-Agent", agent);
             connection.setRequestProperty("Accept", accept);
+            if (!bearer.isEmpty()) connection.setRequestProperty("Authorization", "Bearer " + bearer);
             boolean success = false;
             try {
                 int status = connection.getResponseCode();

@@ -1178,7 +1178,8 @@ public class MainActivity extends Activity {
             String host = Uri.parse(info.source).getHost();
             String credit = host != null && host.endsWith(".wikipedia.org") ? "Википедия · CC BY-SA"
                     : "commons.wikimedia.org".equals(host) ? "Wikimedia Commons" : "www.tvmaze.com".equals(host) ? "TVmaze"
-                    : "www.stremio.com".equals(host) ? "Cinemeta" : "rutube.ru".equals(host) ? "Rutube" : "Источник данных";
+                    : "www.stremio.com".equals(host) ? "Cinemeta" : "rutube.ru".equals(host) ? "Rutube"
+                    : "www.themoviedb.org".equals(host) ? "TMDB" : "Источник данных";
             TextView attribution = text(this, credit, 13, MINT, 500);
             padding(attribution, 8, 10, 8, 10);
             click(attribution, PANEL, 8, BORDER, () -> {
@@ -1799,12 +1800,58 @@ public class MainActivity extends Activity {
         content.addView(action("Прозрачность поверх видео · " + store.playbackTransparency() + "%", "theme", false,
                 this::showPlaybackTransparency), MATCH, dp(this, 46));
         gap(content, 22);
+        panelTitle("Данные о фильмах и сериалах", "movie");
+        content.addView(action(store.tmdbToken().isEmpty() ? "Подключить TMDB" : "Настроить TMDB", "link", false,
+                this::showTmdbSettings), MATCH, dp(this, 46));
+        if (!store.tmdbToken().isEmpty()) {
+            gap(content, 8);
+            ImageView tmdb = new ImageView(this);
+            tmdb.setImageResource(R.drawable.tmdb_attribution);
+            tmdb.setScaleType(ImageView.ScaleType.FIT_START);
+            tmdb.setContentDescription("TMDB");
+            content.addView(tmdb, dp(this, 90), dp(this, 24));
+            content.addView(text(this, "This product uses the TMDB API but is not endorsed or certified by TMDB.",
+                    12, SECONDARY, 400), MATCH, WRAP);
+        }
+        gap(content, 22);
         panelTitle("IMDb и диагностика", "file");
         content.addView(action("Сохранить журнал сеанса в «Загрузки»", "file", false, this::saveDiagnosticsFile), MATCH, dp(this, 46));
         gap(content, 22);
         panelTitle("Оформление", "theme");
         int selected = Math.max(0, java.util.Arrays.asList(THEME_KEYS).indexOf(store.theme()));
         content.addView(action(THEME_NAMES[selected], "theme", false, this::showThemes), MATCH, dp(this, 46));
+    }
+
+    private void showTmdbSettings() {
+        LinearLayout form = column(this);
+        padding(form, 20, 12, 20, 8);
+        form.addView(text(this, "Вставьте API Read Access Token из настроек своего аккаунта TMDB.",
+                14, SECONDARY, 400), MATCH, WRAP);
+        gap(form, 8);
+        EditText token = field("API Read Access Token");
+        token.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        token.setImeOptions(EditorInfo.IME_ACTION_DONE | EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING);
+        form.addView(token, MATCH, dp(this, 48));
+        AlertDialog.Builder builder = new AlertDialog.Builder(this).setTitle("Источник TMDB").setView(form)
+                .setNegativeButton("Отмена", null).setPositiveButton("Сохранить", null);
+        if (!store.tmdbToken().isEmpty()) builder.setNeutralButton("Отключить", (dialog, button) -> saveTmdbToken(""));
+        AlertDialog settings = builder.create();
+        settings.setOnShowListener(dialog -> settings.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(view -> {
+            String entered = token.getText().toString().trim();
+            if (!entered.matches("[A-Za-z0-9._~-]{60,4096}")) {
+                token.setError("Нужен API Read Access Token");
+                return;
+            }
+            saveTmdbToken(entered);
+            settings.dismiss();
+        }));
+        settings.show();
+    }
+
+    private void saveTmdbToken(String token) {
+        store.setTmdbToken(token);
+        filmCatalog.metadataSettingsChanged();
+        render(true);
     }
 
     private void showPlaybackTransparency() {
