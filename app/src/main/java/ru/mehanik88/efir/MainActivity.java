@@ -20,6 +20,7 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.provider.OpenableColumns;
 import android.text.Editable;
 import android.text.InputType;
@@ -87,8 +88,12 @@ public class MainActivity extends Activity {
     private final ExecutorService catalogWorker = Executors.newSingleThreadExecutor();
     private final Handler handler = new Handler(Looper.getMainLooper());
     private Posters posters, channelLogos;
+    private static final long METADATA_REFRESH_DELAY = 900L;
+    private static final long REMOTE_IDLE_DELAY = 600L;
     private final Runnable metadataRefresh = this::refreshMetadata;
+    private final Runnable visibleArtwork = this::requestVisibleArtwork;
     private boolean metadataRefreshQueued;
+    private long lastRemoteInput;
     private Airing.Entry openBroadcast;
     private Runnable refreshBroadcastRatings;
     private Runnable refreshGuideProgramme;
@@ -158,14 +163,18 @@ public class MainActivity extends Activity {
     }
 
     private final Runnable onMetadataChanged = () -> {
-        if (visible && refreshGuideProgramme != null) refreshGuideProgramme.run();
-        if (tab == WATCH && !playlistMode) queueMetadataRefresh();
+        if (tab == WATCH && !playlistMode || refreshGuideProgramme != null || refreshBroadcastRatings != null) {
+            queueMetadataRefresh();
+        }
     };
 
     private final Runnable onGuideChanged = () -> {
         boolean changed = syncCatalog();
         if (changed) updateAiring();
-        if (changed && visible) render(true);
+        if (changed && visible) {
+            if (showingGuide()) queueMetadataRefresh();
+            else render(true);
+        }
         if (visible && !playbackMenu() && guideRefreshDue()) startGuide(true);
     };
 
@@ -235,7 +244,9 @@ public class MainActivity extends Activity {
         guideList.setAdapter(guideCards);
         guideList.addOnScrollListener(new RecyclerView.OnScrollListener() {
             @Override public void onScrolled(RecyclerView list, int dx, int dy) {
-                if (dy != 0 && tab == WATCH && !playlistMode) queueMetadataRefresh();
+                if (dy == 0 || tab != WATCH || playlistMode) return;
+                handler.removeCallbacks(visibleArtwork);
+                handler.postDelayed(visibleArtwork, 200);
             }
         });
         page.addView(guideList, new LinearLayout.LayoutParams(MATCH, 0, 1));
@@ -317,6 +328,8 @@ public class MainActivity extends Activity {
 
     private boolean showingGuide() { return tab == LIVE || tab == WATCH && !playlistMode; }
 
+    private boolean guideLoading() { return guideWorking || guideRestoring; }
+
     private boolean guideRefreshDue() {
         return catalog != null && !catalog.playlist.channels.isEmpty() && !guideWorking && !guideRestoring
                 && guideRefresh.due(guideCheckedAt, System.currentTimeMillis());
@@ -325,17 +338,19 @@ public class MainActivity extends Activity {
     private void queueMetadataRefresh() {
         if (!visible || metadataRefreshQueued) return;
         metadataRefreshQueued = true;
-        handler.postDelayed(metadataRefresh, 350);
+        handler.postDelayed(metadataRefresh, METADATA_REFRESH_DELAY);
     }
 
     private void refreshMetadata() {
         metadataRefreshQueued = false;
-        if (!visible || !showingGuide()) return;
-        if (guideList.isShown() && guideList.getScrollState() != RecyclerView.SCROLL_STATE_IDLE) {
+        if (!visible) return;
+        if (SystemClock.uptimeMillis() - lastRemoteInput < REMOTE_IDLE_DELAY
+                || guideList.isShown() && guideList.getScrollState() != RecyclerView.SCROLL_STATE_IDLE) {
             queueMetadataRefresh();
             return;
         }
-        render(true);
+        if (showingGuide()) render(true);
+        if (refreshGuideProgramme != null) refreshGuideProgramme.run();
         if (refreshBroadcastRatings != null) refreshBroadcastRatings.run();
     }
 
@@ -355,6 +370,9 @@ public class MainActivity extends Activity {
     @Override protected void onPause() {
         visible = false;
         handler.removeCallbacks(ticker);
+        handler.removeCallbacks(metadataRefresh);
+        handler.removeCallbacks(visibleArtwork);
+        metadataRefreshQueued = false;
         super.onPause();
     }
 
@@ -842,13 +860,14 @@ public class MainActivity extends Activity {
             gap(content, 12);
         }
         if (matches.isEmpty()) {
-            if (guideWorking && airingEntries.isEmpty()) {
+            if (guideLoading() && airingEntries.isEmpty()) {
                 empty("guide", "Загружаем программу передач", "Подборка появится, когда найдём расписание каналов.", null, null);
             } else if (catalog.playlist.channels.isEmpty()) {
                 empty("live", "В плейлисте нет телеканалов", "Фильмы и сериалы из подписки доступны во вкладке «Из M3U».",
                         movies.isEmpty() && series.isEmpty() ? null : "Открыть видео из M3U", () -> setWatchMode(true));
             } else if (guide.schedules.isEmpty()) {
-                empty("guide", "Телепрограмма пока недоступна", "Подключите XMLTV или обновите поиск программы передач.",
+                empty("guide", guideCheckedAt == 0 ? "Телепрограмма ещё не проверялась" : "Расписание у проверенных источников не найдено",
+                        "Подключите XMLTV или обновите поиск программы передач.",
                         "Открыть источники", () -> selectTab(SOURCES));
             } else {
                 empty("movie", "Ничего не найдено", term.isEmpty() ? "В доступной программе сейчас нет передач этого типа."
@@ -864,6 +883,7 @@ public class MainActivity extends Activity {
         if (details != null && !visibleEntries.contains(details)) visibleEntries.add(0, details);
         if (!guideRestoring) filmCatalog.requestArtwork(visibleEntries);
         int scored = 0, active = 0, queued = 0, retry = 0;
+        long next = 0;
         for (Airing.Entry entry : matches) {
             RatingState state = filmCatalog.ratingState(entry, ratingSource, now);
             switch (state) {
@@ -871,19 +891,24 @@ public class MainActivity extends Activity {
                 case ACTIVE: active++; break;
                 case QUEUED: queued++; break;
                 case RETRY:
-                case UNAVAILABLE: retry++; break;
+                case UNAVAILABLE:
+                    retry++;
+                    long attempt = filmCatalog.nextRatingAttempt(entry, ratingSource, now);
+                    if (attempt > 0 && (next == 0 || attempt < next)) next = attempt;
+                    break;
                 default: break;
             }
-            guideItems.add(new GuideItem(entry.channel, entry.programme, entry, ratingSource, state, now, guide.logo(entry.channel)));
+            guideItems.add(new GuideItem(entry.channel, entry.programme, entry, ratingSource, state, now, guide.logo(entry.channel), ""));
         }
-        long next = retry == 0 ? 0 : filmCatalog.nextRatingAttempt(now);
         if (now >= nextProgressLog) {
             nextProgressLog = now + 5_000L;
             Diagnostics.log(this, "watch_progress", "source=" + ratingSource + " total=" + matches.size() + " scored=" + scored
                     + " active=" + active + " queued=" + queued + " retry=" + retry
                     + " batch_wait_s=" + (next == 0 ? 0 : (next - now + 999) / 1000));
         }
-        String status = ratingName(ratingSource) + " · с оценкой " + scored + " из " + matches.size();
+        int missing = matches.size() - scored - active - queued - retry;
+        String status = ratingName(ratingSource) + " · с оценкой " + scored + " из " + matches.size() + " передач";
+        if (missing > 0) status += " · оценка не найдена " + missing;
         if (active > 0) status += " · проверяем " + active;
         if (queued > 0) status += " · в очереди " + queued;
         if (retry > 0) status += " · повторим " + retry;
@@ -897,18 +922,31 @@ public class MainActivity extends Activity {
         gap(content, 8);
     }
 
+    private void requestVisibleArtwork() {
+        if (!visible || guideRestoring || tab != WATCH || playlistMode || !guideList.isShown()) return;
+        List<GuideItem> items = guideCards.getCurrentList();
+        int first = Math.max(1, guideLayout.findFirstVisibleItemPosition());
+        int last = Math.min(items.size() - 1, guideLayout.findLastVisibleItemPosition() + 2 * gridColumns);
+        List<Airing.Entry> entries = new ArrayList<>();
+        for (int i = first; i <= last; i++) {
+            Airing.Entry entry = items.get(i).broadcast;
+            if (entry != null) entries.add(entry);
+        }
+        if (!entries.isEmpty()) filmCatalog.requestArtwork(entries);
+    }
+
     private static final class GuideItem {
-        static final GuideItem HEADER = new GuideItem(null, null, null, null, RatingState.MISSING, 0, "");
+        static final GuideItem HEADER = new GuideItem(null, null, null, null, RatingState.MISSING, 0, "", "");
         final Playlist.Entry channel;
         final Guide.Programme programme;
         final Airing.Entry broadcast;
         final Airing.Sort source;
         final RatingState ratingState;
         final long now;
-        final String channelLogo;
+        final String channelLogo, scheduleStatus;
 
         GuideItem(Playlist.Entry channel, Guide.Programme programme, Airing.Entry broadcast,
-                  Airing.Sort source, RatingState ratingState, long now, String channelLogo) {
+                  Airing.Sort source, RatingState ratingState, long now, String channelLogo, String scheduleStatus) {
             this.channel = channel;
             this.programme = programme;
             this.broadcast = broadcast;
@@ -916,6 +954,7 @@ public class MainActivity extends Activity {
             this.ratingState = ratingState;
             this.now = now;
             this.channelLogo = channelLogo;
+            this.scheduleStatus = scheduleStatus;
         }
     }
 
@@ -928,7 +967,8 @@ public class MainActivity extends Activity {
         }
 
         @Override public boolean areContentsTheSame(GuideItem previous, GuideItem next) {
-            if (previous.programme != next.programme || !previous.channelLogo.equals(next.channelLogo)) return false;
+            if (previous.programme != next.programme || !previous.channelLogo.equals(next.channelLogo)
+                    || !previous.scheduleStatus.equals(next.scheduleStatus)) return false;
             if (next.programme != null && previous.now / DISPLAY_REFRESH != next.now / DISPLAY_REFRESH) return false;
             if (next.broadcast == null) return true;
             if (previous.source != next.source || previous.ratingState != next.ratingState) return false;
@@ -1229,6 +1269,8 @@ public class MainActivity extends Activity {
 
     @Override public boolean dispatchKeyEvent(KeyEvent event) {
         int key = event.getKeyCode();
+        if (event.getAction() == KeyEvent.ACTION_DOWN && (key >= KeyEvent.KEYCODE_DPAD_UP && key <= KeyEvent.KEYCODE_DPAD_CENTER
+                || key == KeyEvent.KEYCODE_ENTER || key == KeyEvent.KEYCODE_NUMPAD_ENTER)) lastRemoteInput = SystemClock.uptimeMillis();
         if (remoteLayout && (key == KeyEvent.KEYCODE_DPAD_CENTER || key == KeyEvent.KEYCODE_ENTER
                 || key == KeyEvent.KEYCODE_NUMPAD_ENTER)) {
             View focus = getCurrentFocus();
@@ -1464,7 +1506,8 @@ public class MainActivity extends Activity {
         for (int i = 0; preferred != null && i < channels.size(); i++) {
             if (preferred.equals(LiveBrowser.channelKey(channels.get(i)))) { selection = i; break; }
         }
-        liveBrowser.show(liveGroups, groupIndex, channels, selection, guide, now, guideWorking, !remoteLayout && !playbackMenu());
+        liveBrowser.show(liveGroups, groupIndex, channels, selection, guide, now, guideLoading(), guideCheckedAt > 0, guideWorking,
+                !remoteLayout && !playbackMenu());
     }
 
     private void showLiveGroups(int selected) {
@@ -1506,7 +1549,8 @@ public class MainActivity extends Activity {
         for (Playlist.Entry channel : matches) {
             Guide.Programme programme = guide.current(channel, now);
             if (programme != null) covered++;
-            guideItems.add(new GuideItem(channel, programme, null, null, RatingState.MISSING, now, guide.logo(channel)));
+            String status = programme == null ? guide.scheduleStatus(channel, now, guideLoading(), guideCheckedAt > 0) : "";
+            guideItems.add(new GuideItem(channel, programme, null, null, RatingState.MISSING, now, guide.logo(channel), status));
         }
         liveStatus(matches.size(), covered);
         gap(content, 14);
@@ -1532,8 +1576,9 @@ public class MainActivity extends Activity {
             banner.addView(new Ui.Icon(this, "guide", MINT, 19), dp(this, 22), dp(this, 22));
         }
         gap(banner, 9);
-        String status = guideWorking ? "Ищем программу передач…" : covered == 0 ? "Телепрограмма пока недоступна"
-                : "Телепрограмма · " + covered + " из " + channelCount;
+        String status = covered > 0 ? "Телепрограмма · " + covered + " из " + channelCount
+                : guideLoading() ? "Загружаем расписание…"
+                : guideCheckedAt == 0 ? "Расписание ещё не проверялось" : "Нет передач в расписании на это время";
         banner.addView(text(this, status, 13, SECONDARY, 500), new LinearLayout.LayoutParams(0, WRAP, 1));
         if (!guideWorking) banner.addView(iconButton("refresh", "Обновить программу", () -> startGuide(true)), dp(this, 43), dp(this, 40));
         content.addView(banner, MATCH, WRAP);
@@ -1587,7 +1632,7 @@ public class MainActivity extends Activity {
             button.setContentDescription(channel.title + (current == null ? "" : ", " + current.title) + ". Смотреть канал");
             schedule.setContentDescription("Программа передач. " + channel.title);
             name.setText(channel.title);
-            programme.setText(current == null ? "Нет данных о передаче" : current.title);
+            programme.setText(current == null ? item.scheduleStatus : current.title);
             programmeTime.setVisibility(current == null ? View.GONE : View.VISIBLE);
             if (current != null) {
                 clock.setText(programmeTime(current));
@@ -1613,7 +1658,7 @@ public class MainActivity extends Activity {
         padding(channelHeading, 22, 12, 22, 6);
         AlertDialog.Builder builder = new AlertDialog.Builder(this).setCustomTitle(channelHeading)
                 .setPositiveButton("Смотреть канал", (dialog, button) -> play(channel)).setNegativeButton("Закрыть", null);
-        if (rows.isEmpty()) builder.setMessage(guideWorking ? "Ищем программу передач…" : "Для этого канала расписание пока не найдено.");
+        if (rows.isEmpty()) builder.setMessage(guide.scheduleStatus(channel, now, guideLoading(), guideCheckedAt > 0));
         else builder.setItems(rows.toArray(new String[0]), (dialog, which) -> {
             if (((AlertDialog) dialog).getListView().isInTouchMode()) showGuideProgramme(channel, upcoming.get(which));
             else play(channel);

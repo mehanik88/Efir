@@ -62,7 +62,7 @@ final class LiveBrowser {
     private Guide guide = new Guide();
     private long now;
     private Playlist.Entry selected;
-    private boolean loading, showPlayButton;
+    private boolean loading, checked, showPlayButton;
 
     LiveBrowser(Context context, Posters channelLogos, Consumer<String> selectGroup, Consumer<Playlist.Entry> selectChannel,
                 Consumer<Playlist.Entry> play, BiConsumer<Playlist.Entry, Guide.Programme> showProgramme,
@@ -179,22 +179,24 @@ final class LiveBrowser {
     }
 
     void show(List<Group> groups, int groupIndex, List<Playlist.Entry> channels, int channelIndex, Guide guide,
-              long now, boolean loading, boolean showPlayButton) {
+              long now, boolean loading, boolean checked, boolean updating, boolean showPlayButton) {
+        boolean refreshRows = this.guide != guide || this.now / 30_000L != now / 30_000L;
         this.guide = guide;
         this.now = now;
         this.loading = loading;
+        this.checked = checked;
         this.showPlayButton = showPlayButton;
         Playlist.Entry next = channelIndex < 0 ? null : channels.get(channelIndex);
         boolean changed = next != selected;
         selected = next;
         groupRows.set(groups, groupIndex, false);
-        channelRows.set(channels, channelIndex, true);
+        channelRows.set(channels, channelIndex, refreshRows);
         if (channelIndex >= 0 && (changed || channelIndex < channelRows.list.getFirstVisiblePosition()
                 || channelIndex > channelRows.list.getLastVisiblePosition())) channelRows.list.setSelection(channelIndex);
-        updateSchedule(changed);
+        updateSchedule(changed, refreshRows);
         if (refresh != null) {
-            refresh.setEnabled(!loading);
-            refresh.setAlpha(loading ? .45f : 1f);
+            refresh.setEnabled(!updating);
+            refresh.setAlpha(updating ? .45f : 1f);
         }
     }
 
@@ -204,17 +206,17 @@ final class LiveBrowser {
             selected = channel;
             now = System.currentTimeMillis();
             channelRows.highlight(position);
-            updateSchedule(true);
+            updateSchedule(true, false);
         }
         selectionChanged.accept(channel);
     }
 
-    private void updateSchedule(boolean channelChanged) {
+    private void updateSchedule(boolean channelChanged, boolean refreshRows) {
         List<Guide.Programme> upcoming = new ArrayList<>();
         if (selected != null) {
             for (Guide.Programme programme : guide.schedule(selected)) if (programme.end > now) upcoming.add(programme);
         }
-        programmeRows.set(upcoming, -1, true);
+        programmeRows.set(upcoming, -1, refreshRows);
         if (channelChanged && !upcoming.isEmpty()) programmeRows.list.setSelection(0);
         channelTitle.setText(selected == null ? "Выберите канал" : selected.title);
         selectedLogo.setVisibility(selected == null ? View.GONE : View.VISIBLE);
@@ -222,8 +224,8 @@ final class LiveBrowser {
         else selectedLogo.bind(selected.title, guide.logo(selected), selected.logo);
         watch.setVisibility(selected != null && showPlayButton ? View.VISIBLE : View.GONE);
         guideStatus.setVisibility(upcoming.isEmpty() ? View.VISIBLE : View.GONE);
-        guideStatus.setText(loading ? "Ищем программу передач…" : selected == null ? "В этой подборке нет каналов"
-                : "Расписание для канала пока недоступно");
+        guideStatus.setText(selected == null ? "В этой подборке нет каналов"
+                : guide.scheduleStatus(selected, now, loading, checked));
     }
 
     private LinearLayout pane(float weight) {

@@ -37,6 +37,10 @@ import java.util.regex.Pattern;
 final class FilmCatalog {
     private static final long HOUR = 3_600_000L;
     private static final long RETRY_DELAY = 120_000L;
+    private static final long WIKIMEDIA_PAUSE = 5 * 60_000L;
+    private static final long RATING_WORK_DELAY = 200L;
+    private static final String METADATA_AGENT = "Efir/1.3.28 (https://github.com/mehanik88/Efir)";
+    private static final MetadataThrottle WIKIMEDIA = new MetadataThrottle(900);
     private static final long RUTUBE_CACHE_AGE = 7 * 24 * HOUR;
     private static final String RUTUBE_SEARCH = "https://rutube.ru/api/search/video/?format=json&query=";
     private static final Set<String> FILM_TYPES = new HashSet<>(Arrays.asList("Q11424", "Q202866", "Q506240", "Q226730", "Q20650540", "Q229390", "Q24862"));
@@ -58,6 +62,9 @@ final class FilmCatalog {
     private final Set<String> loadingRatings = new HashSet<>();
     private final Runnable ratingWork = this::pumpRatings;
     private long nextRatingWork;
+    private long lastRatingWork;
+    private boolean metadataChangeQueued;
+    private final Runnable publishMetadataChange = this::notifyMetadataChanged;
 
     private final Handler main = new Handler(Looper.getMainLooper());
     private final ExecutorService lookups = Executors.newFixedThreadPool(4);
@@ -68,6 +75,7 @@ final class FilmCatalog {
     private final ExecutorService rutubeWorker = Executors.newSingleThreadExecutor();
     private final Set<String> pendingRutube = new HashSet<>();
     private final LruCache<String, Cached> rutubeResults = new LruCache<>(1024);
+    private final LruCache<String, String> episodeKeys = new LruCache<>(1024);
     private volatile long rutubeBlockedUntil;
     private final Set<String> pending = new HashSet<>();
     private final Set<String> localPending = new HashSet<>(), titlePending = new HashSet<>();
@@ -118,11 +126,22 @@ final class FilmCatalog {
         }
     }
 
+    private static final class ProviderCoolingDown extends IOException {
+        final long until;
+
+        ProviderCoolingDown(long until) {
+            super("Metadata provider requested a pause");
+            this.until = until;
+        }
+    }
+
     private static final class LookupAttempt {
         boolean retry;
+        long retryAfter;
 
         void failed(Exception error) {
             if (!(error instanceof Network.HttpError) || ((Network.HttpError) error).status != 404) retry = true;
+            if (error instanceof ProviderCoolingDown) retryAfter = Math.max(retryAfter, ((ProviderCoolingDown) error).until);
         }
     }
 
@@ -170,10 +189,18 @@ final class FilmCatalog {
     Airing.Info enrich(Airing.Entry entry) {
         Airing.Info info = enrich(entry.original);
         if (info.kind != Airing.Kind.SERIES) return info;
-        String episode = RutubeMetadata.episodeKey(entry.programme.title);
+        String episode = episodeKey(entry.programme.title);
         if (episode.isEmpty()) return info;
         Cached rutube = rutubeResults.get(rutubeKey(entry.original, episode));
         return rutube == null ? info : info.fill(usablePoster(entry.original.lookupKey(), rutube.info));
+    }
+
+    private String episodeKey(String title) {
+        String known = episodeKeys.get(title);
+        if (known != null) return known;
+        String episode = RutubeMetadata.episodeKey(title);
+        episodeKeys.put(title, episode);
+        return episode;
     }
 
     private Airing.Info usablePoster(String key, Airing.Info info) {
@@ -191,7 +218,7 @@ final class FilmCatalog {
         long expires = now + 5 * 60_000L;
         rejected.put(rejectedKey, expires);
         if (url.startsWith("https://images.metahub.space/")) rejected.put("cinemeta\n" + key, expires);
-        listeners.forEach(Runnable::run);
+        queueMetadataChanged();
     }
 
     void setAiring(List<Airing.Entry> entries) {
@@ -246,7 +273,7 @@ final class FilmCatalog {
             String key = entry.original.lookupKey();
             if (info.poster.isEmpty()) queueArtwork(entry.original, info, now, false);
             if (info.poster.isEmpty() || info.description.isEmpty()) {
-                String episode = info.kind == Airing.Kind.SERIES ? RutubeMetadata.episodeKey(entry.programme.title) : "";
+                String episode = info.kind == Airing.Kind.SERIES ? episodeKey(entry.programme.title) : "";
                 if (info.kind == Airing.Kind.FILM || !episode.isEmpty()) queueRutube(entry.original, episode, now);
             }
             if ((info.poster.isEmpty() || info.description.isEmpty()) && !ratingQueue.containsKey(key) && !loadingRatings.contains(key)) {
@@ -257,10 +284,22 @@ final class FilmCatalog {
 
     private void ratingChanged() {
         if (!ratingQueue.isEmpty()) scheduleRatingWork(System.currentTimeMillis());
+        queueMetadataChanged();
+    }
+
+    private void queueMetadataChanged() {
+        if (closed || metadataChangeQueued) return;
+        metadataChangeQueued = true;
+        main.postDelayed(publishMetadataChange, 600);
+    }
+
+    private void notifyMetadataChanged() {
+        metadataChangeQueued = false;
         listeners.forEach(Runnable::run);
     }
 
     private void scheduleRatingWork(long when) {
+        when = Math.max(when, lastRatingWork + RATING_WORK_DELAY);
         if (closed || nextRatingWork != 0 && nextRatingWork <= when) return;
         main.removeCallbacks(ratingWork);
         nextRatingWork = when;
@@ -271,6 +310,7 @@ final class FilmCatalog {
         nextRatingWork = 0;
         if (closed || ratingQueue.isEmpty()) return;
         long now = System.currentTimeMillis();
+        lastRatingWork = now;
         Map<String, Airing.Info> local = new LinkedHashMap<>(), remote = new LinkedHashMap<>();
         Map<String, RatingHistory.Result> changes = new LinkedHashMap<>();
         java.util.Iterator<Map.Entry<String, Airing.Info>> it = ratingQueue.entrySet().iterator();
@@ -293,7 +333,7 @@ final class FilmCatalog {
         }
         if (!changes.isEmpty()) {
             HISTORY_WORKER.execute(() -> history.save(changes));
-            listeners.forEach(Runnable::run);
+            queueMetadataChanged();
         }
         queueLocalTitles(local);
         queueNetworkTitles(remote, now);
@@ -335,7 +375,8 @@ final class FilmCatalog {
         if (imdbRetry > now && !info.imdbId.isEmpty()) retryAt(imdbRetry, now);
         boolean imdbIndexed = info.imdbId.isEmpty() ? idsChecked : imdbMisses.contains(info.imdbId);
         boolean alternateDone = false;
-        if (imdbIndexed || !info.imdbId.isEmpty() && imdbRetry > now) {
+        boolean seekAlternate = info.imdbId.isEmpty() && localChecked.contains(key) && WIKIMEDIA.blockedUntil() > now;
+        if (imdbIndexed || seekAlternate || !info.imdbId.isEmpty() && imdbRetry > now) {
             Cached alternate = queueArtwork(original, info, now, true);
             if (alternate != null && alternate.retry) retryAt(alternate.expires, now);
             alternateDone = alternate != null && !alternate.retry;
@@ -377,8 +418,9 @@ final class FilmCatalog {
 
     private void queueNetworkTitles(Map<String, Airing.Info> candidates, long now) {
         if (candidates.isEmpty() || !titlePending.isEmpty()) return;
-        if (nextTitleBatch > now) {
-            scheduleRatingWork(nextTitleBatch);
+        long nextBatch = Math.max(nextTitleBatch, WIKIMEDIA.blockedUntil());
+        if (nextBatch > now) {
+            scheduleRatingWork(nextBatch);
             return;
         }
         String firstKey = candidates.keySet().iterator().next();
@@ -404,7 +446,10 @@ final class FilmCatalog {
             int httpStatus = 0;
             long providerDelay = 0;
             try { result.putAll(networkTitles(batch, language)); }
-            catch (Network.HttpError error) {
+            catch (ProviderCoolingDown error) {
+                unavailable = true;
+                providerDelay = Math.max(0, error.until - System.currentTimeMillis());
+            } catch (Network.HttpError error) {
                 unavailable = true;
                 httpStatus = error.status;
                 providerDelay = error.status == 429 ? Math.max(RETRY_DELAY, error.retryAfter) : error.retryAfter;
@@ -532,13 +577,8 @@ final class FilmCatalog {
         return RatingState.QUEUED;
     }
 
-    long nextRatingAttempt(long now) {
-        long next = Long.MAX_VALUE;
-        for (Map.Entry<String, Airing.Info> entry : ratingQueue.entrySet()) {
-            Airing.Info info = enrich(entry.getValue());
-            if (info.imdb == 0) next = Math.min(next, retryTime(entry.getKey(), info, true, now));
-            if (info.kp == 0) next = Math.min(next, retryTime(entry.getKey(), info, false, now));
-        }
+    long nextRatingAttempt(Airing.Entry entry, Airing.Sort source, long now) {
+        long next = retryTime(entry.original.lookupKey(), entry.info, source == Airing.Sort.IMDB, now);
         return next == Long.MAX_VALUE ? 0 : next;
     }
 
@@ -546,6 +586,8 @@ final class FilmCatalog {
         long next = Long.MAX_VALUE;
         boolean missingId = imdb ? info.imdbId.isEmpty() : info.kpId.isEmpty();
         if (missingId) {
+            long blocked = WIKIMEDIA.blockedUntil();
+            if (blocked > now) next = Math.min(next, blocked);
             Long title = titleRetry.get(key);
             if (title != null && title > now) next = Math.min(next, title);
             Cached facts = found.get(key);
@@ -645,6 +687,11 @@ final class FilmCatalog {
     }
 
     private void queueFacts(String key, Airing.Info original, long now) {
+        long blocked = WIKIMEDIA.blockedUntil();
+        if (blocked > now) {
+            retryAt(blocked, now);
+            return;
+        }
         Cached previous = found.get(key);
         if (pending.size() >= 12 || pending.contains(key) || (previous != null && previous.expires > now)) return;
         pending.add(key);
@@ -669,7 +716,8 @@ final class FilmCatalog {
         Cached facts = found.get(key);
         String alias = !original.originalTitle.isEmpty() ? original.originalTitle : facts == null ? "" : facts.alias;
         boolean registered = !combined.imdbId.isEmpty();
-        if (!registered && alias.isEmpty() && facts == null && CYRILLIC.matcher(combined.name).find()) return null;
+        if (!registered && alias.isEmpty() && facts == null && CYRILLIC.matcher(combined.name).find()
+                && !(forRatings && WIKIMEDIA.blockedUntil() > now)) return null;
         Long cineRetryAt = rejected.get("cinemeta\n" + key);
         boolean useCinemeta = forRatings || cineRetryAt == null || cineRetryAt <= now;
         String route = "art\n" + key + "\n" + combined.imdbId + "\n" + alias + "\n" + useCinemeta;
@@ -879,8 +927,9 @@ final class FilmCatalog {
             }
         }
         boolean useful = !poster.isEmpty() || !description.isEmpty() || !imdbId.equals(original.imdbId) || !kpId.equals(original.kpId);
+        long expires = System.currentTimeMillis() + (attempt.retry ? RETRY_DELAY : useful ? 24 * HOUR : HOUR);
         return new Cached(metadata(original.kind, description, poster, year, imdbId, kpId, source), alias,
-                System.currentTimeMillis() + (attempt.retry ? RETRY_DELAY : useful ? 24 * HOUR : HOUR), attempt.retry);
+                Math.max(expires, attempt.retryAfter), attempt.retry);
     }
 
     private static Airing.Info metadata(Airing.Kind kind, String description, String poster, int year, String imdbId, String kpId, String source) {
@@ -1099,7 +1148,29 @@ final class FilmCatalog {
         String host = Uri.parse(address).getHost();
         String source = "www.wikidata.org".equals(host) ? "wikidata" : "v3-cinemeta.strem.io".equals(host) ? "cinemeta"
                 : "api.tvmaze.com".equals(host) ? "tvmaze" : "rutube.ru".equals(host) ? "rutube" : "wikipedia";
-        try (Network.Response response = Network.open(address, 2 * 1024 * 1024, 3500, "application/json")) {
+        boolean wikimedia = "www.wikidata.org".equals(host) || host != null && host.endsWith(".wikipedia.org");
+        if (!wikimedia) return fetchText(address, source, Network.AGENT);
+        WIKIMEDIA.acquire();
+        try {
+            long blocked = WIKIMEDIA.blockedUntil();
+            if (blocked > System.currentTimeMillis()) throw new ProviderCoolingDown(blocked);
+            return fetchText(address, source, METADATA_AGENT);
+        } catch (Network.HttpError error) {
+            if (error.status != 429 && error.retryAfter == 0) throw error;
+            long pause = error.status == 429 ? Math.max(WIKIMEDIA_PAUSE, error.retryAfter) : error.retryAfter;
+            long until = after(System.currentTimeMillis(), pause);
+            WIKIMEDIA.blockUntil(until);
+            Diagnostics.log(context, "metadata_pause", "source=wikimedia status=" + error.status
+                    + " retry_s=" + pause / 1000 + Diagnostics.elapsed(started));
+            throw new ProviderCoolingDown(until);
+        } finally {
+            WIKIMEDIA.release();
+        }
+    }
+
+    private String fetchText(String address, String source, String agent) throws IOException {
+        long started = System.nanoTime();
+        try (Network.Response response = Network.open(address, 2 * 1024 * 1024, 3500, "application/json", agent)) {
             String result = readText(response.input, 2 * 1024 * 1024);
             Diagnostics.log(context, "metadata_request", "source=" + source + " status=ok" + Diagnostics.elapsed(started));
             return result;

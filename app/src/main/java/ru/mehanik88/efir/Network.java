@@ -57,12 +57,16 @@ final class Network {
     }
 
     static Response open(String address, long limit, int timeout, String accept) throws IOException {
+        return open(address, limit, timeout, accept, AGENT);
+    }
+
+    static Response open(String address, long limit, int timeout, String accept, String agent) throws IOException {
         for (int redirects = 0; redirects < 6; redirects++) {
             HttpURLConnection connection = (HttpURLConnection) new URL(address).openConnection();
             connection.setInstanceFollowRedirects(false);
             connection.setConnectTimeout(timeout);
             connection.setReadTimeout(timeout);
-            connection.setRequestProperty("User-Agent", AGENT);
+            connection.setRequestProperty("User-Agent", agent);
             connection.setRequestProperty("Accept", accept);
             boolean success = false;
             try {

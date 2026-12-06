@@ -148,6 +148,15 @@ final class Guide {
         return Collections.emptyList();
     }
 
+    String scheduleStatus(Playlist.Entry channel, long now, boolean loading, boolean checked) {
+        if (loading) return "Загружаем расписание…";
+        if (!checked && schedule(channel).isEmpty()) return "Расписание ещё не проверялось";
+        for (Programme programme : schedule(channel)) {
+            if (programme.end > now) return "Сейчас для канала нет передачи в расписании";
+        }
+        return "У проверенных источников нет расписания для канала";
+    }
+
     Programme current(Playlist.Entry channel, long now) {
         for (Programme programme : schedule(channel)) {
             if (programme.isOn(now)) return programme;
