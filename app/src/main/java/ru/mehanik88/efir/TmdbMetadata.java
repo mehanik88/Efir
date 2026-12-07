@@ -25,6 +25,18 @@ final class TmdbMetadata {
         return match;
     }
 
+    static boolean hasAlias(JSONObject details, boolean series, String name) {
+        JSONObject aliases = details.optJSONObject("alternative_titles");
+        JSONArray rows = aliases == null ? null : aliases.optJSONArray(series ? "results" : "titles");
+        String query = Airing.normalizedTitle(name);
+        if (query.isEmpty()) return false;
+        for (int i = 0; rows != null && i < rows.length(); i++) {
+            JSONObject alias = rows.optJSONObject(i);
+            if (alias != null && query.equals(Airing.normalizedTitle(alias.optString("title")))) return true;
+        }
+        return false;
+    }
+
     static Airing.Info info(JSONObject row, Airing.Kind kind, String imdbId) {
         boolean series = kind == Airing.Kind.SERIES;
         String year = row.optString(series ? "first_air_date" : "release_date");

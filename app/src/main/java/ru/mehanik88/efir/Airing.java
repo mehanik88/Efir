@@ -184,6 +184,13 @@ final class Airing {
         return match.matches() ? match.group(1) : "";
     }
 
+    private static final Pattern DASHED_EPISODE = Pattern.compile("\\s*[-–—]{1,2}\\s*\\d{1,2}\\s*[-–—_]\\s*\\d{1,3}\\s*$");
+
+    static String seriesTitle(String name) {
+        String base = DASHED_EPISODE.matcher(name).replaceFirst("");
+        return base.length() >= 3 ? base : name;
+    }
+
     static boolean hasNumberedEpisode(String value) { return EPISODE.matcher(value).find() || NUMBERED_EPISODE.matcher(value).find(); }
 
     static Comparator<Entry> order(Sort time, Sort source, long now) {

@@ -29,7 +29,6 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
-import java.util.regex.Pattern;
 import java.util.zip.GZIPInputStream;
 
 final class FilmIndex {
@@ -38,7 +37,6 @@ final class FilmIndex {
     private static final String DATASET = "https://datasets.imdbws.com/title.ratings.tsv.gz";
     private static final long DAY = 86_400_000L;
     private static final Object TITLES_LOCK = new Object(), RATINGS_LOCK = new Object();
-    private static final Pattern EPISODE_SUFFIX = Pattern.compile("\\s*[-–—]{1,2}\\s*\\d{1,2}\\s*[-–—_]\\s*\\d{1,3}\\s*$");
     private final Context context;
     private final File titles, downloadedTitles, scores, legacy;
     private final SharedPreferences titleState;
@@ -158,7 +156,7 @@ final class FilmIndex {
         Airing.Info match = byName(db, info, info.name, kind, year);
         if (match == null && !info.originalTitle.isEmpty()) match = byName(db, info, info.originalTitle, kind, year);
         if (match == null && info.kind == Airing.Kind.SERIES) {
-            String base = EPISODE_SUFFIX.matcher(info.name).replaceFirst("");
+            String base = Airing.seriesTitle(info.name);
             if (!base.equals(info.name) && base.length() >= 3) match = byName(db, info, base, kind, year);
         }
         return match;

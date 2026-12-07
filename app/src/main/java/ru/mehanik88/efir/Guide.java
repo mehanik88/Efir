@@ -75,7 +75,11 @@ final class Guide {
         for (Playlist.Entry channel : channels) {
             for (Programme programme : schedule(channel)) {
                 Airing.Info info = Airing.describe(channel, programme);
-                if (info.kind == Airing.Kind.OTHER || info.imdbId.isEmpty() && info.kpId.isEmpty()) continue;
+                if (info.kind == Airing.Kind.OTHER) continue;
+                if (info.imdb > 0 || info.kp > 0) {
+                    if (!info.imdbId.isEmpty()) indexTitle("imdb:" + info.imdbId, info);
+                    if (!info.kpId.isEmpty()) indexTitle("kp:" + info.kpId, info);
+                } else if (info.imdbId.isEmpty() && info.kpId.isEmpty()) continue;
                 String key = titleKey(info);
                 if (info.year > 0) indexTitle(key + info.year, info);
                 if (info.description.length() >= 60) indexTitle(key + info.description, info);
@@ -94,7 +98,10 @@ final class Guide {
 
     Airing.Info metadata(Playlist.Entry channel, Programme programme) {
         Airing.Info info = Airing.describe(channel, programme);
-        if (info.kind == Airing.Kind.OTHER || !info.imdbId.isEmpty() && !info.kpId.isEmpty()) return info;
+        if (info.kind == Airing.Kind.OTHER) return info;
+        if (!info.imdbId.isEmpty()) info = fillRatings(info, titleIds.get("imdb:" + info.imdbId));
+        if (!info.kpId.isEmpty()) info = fillRatings(info, titleIds.get("kp:" + info.kpId));
+        if (info.imdb > 0 && info.kp > 0 && !info.imdbId.isEmpty() && !info.kpId.isEmpty()) return info;
         String key = titleKey(info);
         Airing.Info byDescription = info.description.length() >= 60 ? titleIds.get(key + info.description) : null;
         Airing.Info byYear = info.year > 0 ? titleIds.get(key + info.year) : null;
@@ -102,7 +109,15 @@ final class Guide {
         Airing.Info match = byDescription != null ? byDescription : byYear;
         if (match == null || !compatibleIds(info, match)) return info;
         if (info.year > 0 && match.year > 0 && info.year != match.year) return info;
-        return info.withIds(info.imdbId.isEmpty() ? match.imdbId : info.imdbId, info.kpId.isEmpty() ? match.kpId : info.kpId);
+        return fillRatings(info.withIds(info.imdbId.isEmpty() ? match.imdbId : info.imdbId,
+                info.kpId.isEmpty() ? match.kpId : info.kpId), match);
+    }
+
+    private static Airing.Info fillRatings(Airing.Info info, Airing.Info match) {
+        if (match == null || !compatibleIds(info, match)) return info;
+        double imdb = info.imdb > 0 ? info.imdb : match.imdb;
+        double kp = info.kp > 0 ? info.kp : match.kp;
+        return imdb == info.imdb && kp == info.kp ? info : info.withRatings(imdb, kp);
     }
 
     private static boolean compatibleIds(Airing.Info a, Airing.Info b) {

@@ -56,6 +56,8 @@ final class FilmCatalog {
     private static final Pattern IMDB_SCORE = Pattern.compile("<imdb_rating\\b[^>]*>\\s*([0-9.,]+)\\s*</imdb_rating>");
     private final Context context;
     private final File cache;
+    private final LruCache<String, Cached> diskResults = new LruCache<>(2048);
+    private int writesSincePrune;
     private final FilmIndex index;
     private final Store store;
     private volatile long tmdbRetryAt, tvmazeRetryAt;
@@ -99,7 +101,7 @@ final class FilmCatalog {
     private final LruCache<String, Cached> tmdbResults = new LruCache<>(1024);
     private final Set<String> pendingWidgets = new HashSet<>();
     private final LruCache<String, Cached> found = new LruCache<>(1024);
-    private final LruCache<String, Cached> alternatives = new LruCache<>(512);
+    private final LruCache<String, Cached> alternatives = new LruCache<>(2048);
     private final LruCache<String, Scores> widgetScores = new LruCache<>(1024);
     private final LruCache<String, Double> imdbScores = new LruCache<>(1024);
     private final Set<String> imdbMisses = new HashSet<>();
@@ -152,6 +154,7 @@ final class FilmCatalog {
     private static final class LookupAttempt {
         boolean retry;
         long retryAfter;
+        String titleOutcome = "";
 
         void failed(Exception error) {
             if (!(error instanceof Network.HttpError) || ((Network.HttpError) error).status != 404) retry = true;
@@ -380,7 +383,11 @@ final class FilmCatalog {
         queueLocalTitles(local);
         queueNetworkTitles(remote, now);
         // Give batches the Wikimedia slot first. One detailed query can make several calls.
-        if (remote.isEmpty() && titlePending.isEmpty()) facts.forEach((key, info) -> queueFacts(key, info, now));
+        int detailLimit = remote.isEmpty() && titlePending.isEmpty() ? 4 : 1;
+        for (Map.Entry<String, Airing.Info> detail : facts.entrySet()) {
+            if (pending.size() >= detailLimit) break;
+            queueFacts(detail.getKey(), detail.getValue(), now);
+        }
         if (ratingQueue.isEmpty()) {
             main.removeCallbacks(ratingWork);
             nextRatingWork = 0;
@@ -921,8 +928,12 @@ final class FilmCatalog {
         int concurrency = tmdbProblem.isEmpty() ? TMDB_CONCURRENCY : 1;
         if (pendingTmdb.size() >= concurrency || !pendingTmdb.add(key)) return null;
         tmdbWorker.execute(() -> {
-            String cacheKey = "tmdb\n" + key + "\n" + imdb;
+            String cacheKey = "tmdb-v2\n" + key + "\n" + imdb;
             Cached result = readCached(cacheKey, info.kind);
+            if (result == null) {
+                Cached legacy = readCached("tmdb\n" + key + "\n" + imdb, info.kind);
+                if (legacy != null && !legacy.info.imdbId.isEmpty()) result = legacy;
+            }
             if (result == null) {
                 long started = System.nanoTime();
                 LookupAttempt attempt = new LookupAttempt();
@@ -933,7 +944,7 @@ final class FilmCatalog {
                 result = new Cached(match, imdb, expires, attempt.retry);
                 if (!attempt.retry) writeCached(cacheKey, result);
                 Diagnostics.log(context, "tmdb_lookup", "kind=" + info.kind + " result="
-                        + (attempt.retry ? "retry" : match.imdbId.isEmpty() ? "no_id" : "matched") + Diagnostics.elapsed(started));
+                        + (attempt.retry ? "retry" : match.imdbId.isEmpty() ? "no_id" : "matched") + " lookup=" + attempt.titleOutcome + Diagnostics.elapsed(started));
             }
             Cached value = result;
             main.post(() -> {
@@ -1039,18 +1050,23 @@ final class FilmCatalog {
     }
 
     private Cached readCached(String key, Airing.Kind kind) {
+        Cached resident = diskResults.get(key);
+        if (resident != null && resident.expires > System.currentTimeMillis()) return resident;
         File destination = new File(cache, digest(key) + ".json");
         if (!destination.isFile()) return null;
         try (InputStream input = new FileInputStream(destination)) {
             JSONObject row = new JSONObject(readText(input, 8192));
             if (!key.equals(row.optString("key")) || row.optLong("expires") <= System.currentTimeMillis()) return null;
-            return new Cached(new Airing.Info(kind, "", row.optString("description"), row.optString("poster"),
+            Cached value = new Cached(new Airing.Info(kind, "", row.optString("description"), row.optString("poster"),
                     row.optInt("year"), row.optString("imdbId"), row.optString("kpId"), row.optDouble("imdb", 0),
                     row.optDouble("kp", 0), row.optString("source")), row.optString("alias"), row.optLong("expires"));
+            diskResults.put(key, value);
+            return value;
         } catch (IOException | JSONException ignored) { return null; }
     }
 
     private void writeCached(String key, Cached value) {
+        diskResults.put(key, value);
         cache.mkdirs();
         AtomicFile file = new AtomicFile(new File(cache, digest(key) + ".json"));
         FileOutputStream output = null;
@@ -1080,10 +1096,12 @@ final class FilmCatalog {
     }
 
     private synchronized void pruneCache() {
+        if (++writesSincePrune < 128) return;
+        writesSincePrune = 0;
         File[] entries = cache.listFiles((directory, name) -> name.endsWith(".json"));
-        if (entries == null || entries.length <= 960) return;
+        if (entries == null || entries.length <= 8192) return;
         Arrays.sort(entries, Comparator.comparingLong(File::lastModified));
-        for (int i = 0; i < entries.length - 768; i++) entries[i].delete();
+        for (int i = 0; i < entries.length - 7168; i++) entries[i].delete();
     }
 
     private Cached online(Airing.Info original, Consumer<Cached> publish) {
@@ -1219,15 +1237,38 @@ final class FilmCatalog {
                 JSONObject result = rows != null && rows.length() == 1 ? rows.optJSONObject(0) : null;
                 return result == null ? empty : TmdbMetadata.info(result, original.kind, original.imdbId);
             }
-            String name = original.name.trim();
-            if (name.length() < 2 || name.length() > 150) return empty;
-            String year = original.year == 0 ? "" : (series ? "&first_air_date_year=" : "&year=") + original.year;
-            JSONArray rows = tmdbJson("search/" + type + "?language=ru-RU&include_adult=false&query=" + Uri.encode(name) + year, token)
-                    .getJSONArray("results");
-            JSONObject result = TmdbMetadata.exact(rows, original, name);
-            if (result == null) return empty;
-            String imdb = Airing.imdbId(tmdbJson(type + "/" + result.optInt("id") + "/external_ids", token).optString("imdb_id"));
-            return TmdbMetadata.info(result, original.kind, imdb);
+            List<String> names = new ArrayList<>();
+            names.add(original.name.trim());
+            String base = series ? Airing.seriesTitle(original.name) : original.name;
+            if (!base.equals(original.name)) names.add(base);
+            if (!original.originalTitle.isEmpty()) names.add(original.originalTitle);
+            for (String name : names) {
+                if (name.length() < 2 || name.length() > 150) continue;
+                String year = original.year == 0 ? "" : (series ? "&first_air_date_year=" : "&year=") + original.year;
+                JSONArray rows = tmdbJson("search/" + type + "?language=ru-RU&include_adult=false&query=" + Uri.encode(name) + year, token)
+                        .getJSONArray("results");
+                JSONObject result = TmdbMetadata.exact(rows, original, name);
+                String imdb;
+                if (result != null) {
+                    imdb = Airing.imdbId(tmdbJson(type + "/" + result.optInt("id") + "/external_ids", token).optString("imdb_id"));
+                    attempt.titleOutcome = name.equals(names.get(0)) ? "title" : "alternate_name";
+                } else {
+                    attempt.titleOutcome = rows.length() == 0 ? "empty_search" : "no_exact_title";
+                    if (rows.length() != 1) continue;
+                    result = rows.optJSONObject(0);
+                    if (result == null || result.optInt("id") <= 0 || original.year > 0
+                            && original.year != Airing.year(result.optString(series ? "first_air_date" : "release_date"))) continue;
+                    JSONObject details = tmdbJson(type + "/" + result.optInt("id")
+                            + "?append_to_response=alternative_titles,external_ids&language=ru-RU", token);
+                    if (!TmdbMetadata.hasAlias(details, series, name)) continue;
+                    JSONObject ids = details.optJSONObject("external_ids");
+                    imdb = ids == null ? "" : Airing.imdbId(ids.optString("imdb_id"));
+                    attempt.titleOutcome = "catalog_alias";
+                }
+                if (imdb.isEmpty()) attempt.titleOutcome = "no_external_id";
+                return TmdbMetadata.info(result, original.kind, imdb);
+            }
+            return empty;
         } catch (IOException | JSONException error) {
             attempt.failed(error);
             if (attempt.retry && !Thread.currentThread().isInterrupted()) attempt.retryAfter = pauseTmdb(token, error);
