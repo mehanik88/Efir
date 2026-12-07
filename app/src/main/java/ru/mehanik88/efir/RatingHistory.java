@@ -24,13 +24,13 @@ final class RatingHistory extends SQLiteOpenHelper {
     private final Context context;
 
     RatingHistory(Context context) {
-        super(context, "rating-history.sqlite", null, 2);
+        super(context, "rating-history.sqlite", null, 3);
         this.context = context;
     }
 
     @Override public void onCreate(SQLiteDatabase db) {
         db.execSQL("CREATE TABLE results (title_key TEXT PRIMARY KEY, imdb_id TEXT NOT NULL, kp_id TEXT NOT NULL,"
-                + " imdb REAL NOT NULL, kp REAL NOT NULL, complete INTEGER NOT NULL) WITHOUT ROWID");
+                + " imdb REAL NOT NULL, kp REAL NOT NULL, complete INTEGER NOT NULL, checked_at INTEGER NOT NULL DEFAULT 0) WITHOUT ROWID");
         createIndexes(db);
     }
 
@@ -41,6 +41,7 @@ final class RatingHistory extends SQLiteOpenHelper {
 
     @Override public void onUpgrade(SQLiteDatabase db, int oldVersion, int newVersion) {
         if (oldVersion < 2) createIndexes(db);
+        if (oldVersion < 3) db.execSQL("ALTER TABLE results ADD COLUMN checked_at INTEGER NOT NULL DEFAULT 0");
     }
 
     Map<String, Result> read(Map<String, Airing.Info> titles) {
@@ -50,10 +51,12 @@ final class RatingHistory extends SQLiteOpenHelper {
             String[] args = new String[1];
             for (Map.Entry<String, Airing.Info> title : titles.entrySet()) {
                 args[0] = title.getKey();
-                try (Cursor row = db.rawQuery("SELECT imdb_id, kp_id, imdb, kp, complete FROM results WHERE title_key = ?", args)) {
+                try (Cursor row = db.rawQuery("SELECT imdb_id, kp_id, imdb, kp, complete, checked_at FROM results WHERE title_key = ?", args)) {
                     Airing.Info known = title.getValue();
                     boolean existing = row.moveToFirst();
-                    boolean complete = existing && row.getInt(4) != 0;
+                    boolean complete = existing && row.getInt(4) != 0
+                            && (row.getDouble(2) > 0 && row.getDouble(3) > 0
+                            || row.getLong(5) > System.currentTimeMillis() - 86_400_000L);
                     if (existing) known = known.fill(new Airing.Info(known.kind, "", "", "", 0, row.getString(0),
                             row.getString(1), row.getDouble(2), row.getDouble(3), ""));
                     Airing.Info recovered = known;
@@ -109,6 +112,7 @@ final class RatingHistory extends SQLiteOpenHelper {
                     row.put("imdb", info.imdb);
                     row.put("kp", info.kp);
                     row.put("complete", result.getValue().complete ? 1 : 0);
+                    row.put("checked_at", result.getValue().complete ? System.currentTimeMillis() : 0);
                     if (db.insertWithOnConflict("results", null, row, SQLiteDatabase.CONFLICT_REPLACE) < 0)
                         throw new SQLiteException("Could not save rating result");
                 }

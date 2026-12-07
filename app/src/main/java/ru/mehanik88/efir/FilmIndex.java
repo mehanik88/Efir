@@ -148,8 +148,9 @@ final class FilmIndex {
             Airing.Info match = titleQuery(db, info, "kp > 0 AND kp = ? AND kind = ? AND (? = '0' OR year = ? OR year = 0)",
                     info.kpId, kind, year, year);
             if (match != null) return match;
+            // The same provider ID can be labelled as a different type in XMLTV.
             try (Cursor rows = db.rawQuery("SELECT imdb, kp FROM kp_ids WHERE kp = ? "
-                    + "AND NOT EXISTS (SELECT 1 FROM titles WHERE kp > 0 AND kp = ?) LIMIT 2", new String[]{info.kpId, info.kpId})) {
+                    + "UNION SELECT imdb, kp FROM titles WHERE kp > 0 AND kp = ? LIMIT 2", new String[]{info.kpId, info.kpId})) {
                 return unique(rows, info);
             }
         }

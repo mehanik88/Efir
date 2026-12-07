@@ -124,8 +124,26 @@ final class Airing {
         String rowKey() { return Guide.key(channel) + "\n" + programme.start; }
     }
 
+    private static final Pattern DESCRIPTION_YEAR = Pattern.compile(
+            "(?iu)^\\s*(?:год\\s*:\\s*((?:18|19|20)\\d{2})(?=\\s*[|.,;\\n]|\\s*$)|((?:18|19|20)\\d{2})(?:\\s+г\\.(?=\\s|$)|\\.\\s*страна\\s*:))");
+    private static final Pattern GUIDE_PLACEHOLDER = Pattern.compile(
+            "(?iu)^(?:нет названия|телепрограмма отсутствует|программа передач отсутствует|перерыв(?: в вещании)?|"
+                    + "(?:музыка|мультфильмы) non[- ]stop|новинки (?:мирового|российского) кино)[.! ]*$");
+
     static Info describe(Playlist.Entry channel, Guide.Programme programme) {
         Info info = programme.info;
+        if (GUIDE_PLACEHOLDER.matcher(info.name).matches()) return info.withKind(Kind.OTHER);
+        String seriesName = seriesTitle(info.name);
+        int year = info.year;
+        if (year == 0) {
+            Matcher declared = DESCRIPTION_YEAR.matcher(info.description);
+            if (declared.find()) year = Integer.parseInt(declared.group(1) != null ? declared.group(1) : declared.group(2));
+        }
+        if (!seriesName.equals(info.name) || year != info.year) {
+            info = new Info(seriesName.equals(info.name) ? info.kind : Kind.SERIES, seriesName, info.description,
+                    info.poster, year, info.imdbId, info.kpId, info.imdb, info.kp, info.source, info.originalTitle);
+        }
+        info = EpgSeries.resolve(channel.title, info);
         String base = normalizedTitle(info.name.split("[│┊|]", 2)[0]);
         info = identifyProgramme(channel, info, base);
         if (base.equals("решала") && (normalizedTitle(channel.title).matches("че(?: hd)?")

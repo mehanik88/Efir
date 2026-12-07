@@ -58,6 +58,7 @@ final class FilmCatalog {
     private final File cache;
     private final LruCache<String, Cached> diskResults = new LruCache<>(2048);
     private int writesSincePrune;
+    private int loggedTitleMisses;
     private final FilmIndex index;
     private final Store store;
     private volatile long tmdbRetryAt, tvmazeRetryAt;
@@ -280,8 +281,7 @@ final class FilmCatalog {
                     if (info == null) continue;
                     RatingHistory.Result previous = saved.get(key);
                     if (previous != null) savedRatings.put(key, previous);
-                    if (previous == null || !previous.complete || previous.info.kp == 0 && info.kp == 0
-                            || previous.info.imdb == 0 && info.imdb == 0) {
+                    if (previous == null || !previous.complete) {
                         ratingQueue.put(key, info);
                         queued++;
                     } else restored++;
@@ -370,7 +370,7 @@ final class FilmCatalog {
                     : processRating(key, original, info, now, local, remote, facts);
             if ((complete && !previouslyComplete) || hasProgress(original, info, previous)) {
                 Airing.Info scores = metadata(info.kind, "", "", 0, info.imdbId, info.kpId, "").withRatings(info.imdb, info.kp);
-                RatingHistory.Result result = new RatingHistory.Result(scores, complete || previouslyComplete);
+                RatingHistory.Result result = new RatingHistory.Result(scores, complete);
                 savedRatings.put(key, result);
                 changes.put(key, result);
             }
@@ -944,7 +944,8 @@ final class FilmCatalog {
                 result = new Cached(match, imdb, expires, attempt.retry);
                 if (!attempt.retry) writeCached(cacheKey, result);
                 Diagnostics.log(context, "tmdb_lookup", "kind=" + info.kind + " result="
-                        + (attempt.retry ? "retry" : match.imdbId.isEmpty() ? "no_id" : "matched") + " lookup=" + attempt.titleOutcome + Diagnostics.elapsed(started));
+                        + (attempt.retry ? "retry" : match.imdbId.isEmpty() ? "no_id" : "matched") + " lookup=" + attempt.titleOutcome
+                        + (!attempt.retry && match.imdbId.isEmpty() ? missingTitleSample(info) : "") + Diagnostics.elapsed(started));
             }
             Cached value = result;
             main.post(() -> {
@@ -955,6 +956,13 @@ final class FilmCatalog {
             });
         });
         return null;
+    }
+
+    private synchronized String missingTitleSample(Airing.Info info) {
+        if (loggedTitleMisses >= 20 || info.name.contains("://")) return "";
+        loggedTitleMisses++;
+        String name = info.name.substring(0, Math.min(80, info.name.length())).replaceAll("[\\p{Cntrl}]+", " ");
+        return " year=" + info.year + " title=" + name;
     }
 
     private void queueRatings(Airing.Info info, long now) {
