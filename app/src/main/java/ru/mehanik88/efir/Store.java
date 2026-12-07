@@ -137,6 +137,11 @@ final class Store {
     }
 
     String theme() { return preferences.getString("theme", "night"); }
+    boolean playLastChannelOnLaunch() { return preferences.getBoolean("play_last_channel_on_launch", true); }
+    void setPlayLastChannelOnLaunch(boolean enabled) {
+        preferences.edit().putBoolean("play_last_channel_on_launch", enabled).apply();
+    }
+
     int videoScale() { return preferences.getInt("video_scale", 0); }
     int airingTimeOrder() {
         int legacy = preferences.getInt("airing_sort", 0);

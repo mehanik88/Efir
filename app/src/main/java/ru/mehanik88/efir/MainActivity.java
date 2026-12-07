@@ -1,7 +1,6 @@
 package ru.mehanik88.efir;
 
 import android.Manifest;
-import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.Context;
 import android.content.Intent;
@@ -70,7 +69,7 @@ import ru.mehanik88.efir.FilmCatalog.RatingState;
 
 import static ru.mehanik88.efir.Ui.*;
 
-public class MainActivity extends Activity {
+public class MainActivity extends ScaledActivity {
     static final int WATCH = 0, LIVE = 1, SOURCES = 2;
     private static final int FILE_PICKER = 40, DIAGNOSTICS_PERMISSION = 41, TMDB_FILE_PICKER = 42;
     private static final int PAGE_SIZE = 30;
@@ -82,7 +81,7 @@ public class MainActivity extends Activity {
     private static final DateTimeFormatter DATE = DateTimeFormatter.ofPattern("EEEE, d MMMM", RU);
     static final DateTimeFormatter UPDATED = DateTimeFormatter.ofPattern("d MMM, HH:mm", RU);
     static final DateTimeFormatter SHORT_DATE = DateTimeFormatter.ofPattern("d MMM", RU);
-    private static final String[] TAB_NAMES = {"Что посмотреть", "Сейчас", "Источники"};
+    private static final String[] TAB_NAMES = {"Что посмотреть", "Сейчас", "Настройки"};
     private static final String[] TAB_ICONS = {"spark", "live", "sources"};
     private static final String[] THEME_KEYS = {"day", "night", "system"};
     private static final String[] THEME_NAMES = {"Дневная", "Ночная", "Как в системе"};
@@ -190,7 +189,9 @@ public class MainActivity extends Activity {
         television = getPackageManager().hasSystemFeature(PackageManager.FEATURE_LEANBACK);
         if (!playbackMenu()) {
             if (state == null) Diagnostics.beginSession();
-            Diagnostics.log(this, "app_start", "version=" + appVersion() + " android_api=" + Build.VERSION.SDK_INT);
+            Diagnostics.log(this, "app_start", "version=" + appVersion() + " android_api=" + Build.VERSION.SDK_INT
+                    + " device_dpi=" + getBaseContext().getResources().getDisplayMetrics().densityDpi
+                    + " ui_dpi=" + getResources().getDisplayMetrics().densityDpi);
         }
         timeOrder = Airing.Sort.values()[Math.max(0, Math.min(2, store.airingTimeOrder()))];
         ratingSource = store.airingRatingSource() == Airing.Sort.KINOPOISK.ordinal() ? Airing.Sort.KINOPOISK : Airing.Sort.IMDB;
@@ -200,7 +201,7 @@ public class MainActivity extends Activity {
         filmCatalog = FilmCatalog.acquire(this, onMetadataChanged);
         store.addGuideListener(onGuideChanged);
         savedSource = store.source();
-        startupPlaybackPending = state == null && !playbackMenu() && savedSource != null;
+        startupPlaybackPending = state == null && !playbackMenu() && savedSource != null && store.playLastChannelOnLaunch();
         if (playbackMenu()) {
             tab = LIVE;
             if (savedSource != null && savedSource.id.equals(getIntent().getStringExtra("source_id"))) {
@@ -306,11 +307,13 @@ public class MainActivity extends Activity {
 
     private void arrange(Configuration configuration) {
         landscape = configuration.orientation == Configuration.ORIENTATION_LANDSCAPE;
-        int width = configuration.screenWidthDp;
+        Configuration device = getBaseContext().getResources().getConfiguration();
+        int width = layoutDp(device.screenWidthDp);
+        int smallestWidth = layoutDp(device.smallestScreenWidthDp);
         remoteLayout = configuration.touchscreen == Configuration.TOUCHSCREEN_NOTOUCH
                 || !getPackageManager().hasSystemFeature(PackageManager.FEATURE_TOUCHSCREEN);
         compactNav = remoteLayout || television || width < 600
-                || configuration.smallestScreenWidthDp > 0 && configuration.smallestScreenWidthDp < 600;
+                || smallestWidth > 0 && smallestWidth < 600;
         if (playbackMenu() && television && width >= 600) compactNav = false;
         int navWidth = compactNav ? 56 : 132;
         nav.setLayoutParams(new LinearLayout.LayoutParams(dp(this, navWidth), MATCH));
@@ -872,7 +875,7 @@ public class MainActivity extends Activity {
             } else if (guide.schedules.isEmpty()) {
                 empty("guide", guideCheckedAt == 0 ? "Телепрограмма ещё не проверялась" : "Расписание у проверенных источников не найдено",
                         "Подключите XMLTV или обновите поиск программы передач.",
-                        "Открыть источники", () -> selectTab(SOURCES));
+                        "Открыть настройки", () -> selectTab(SOURCES));
             } else {
                 empty("movie", "Ничего не найдено", term.isEmpty() ? "В доступной программе сейчас нет передач этого типа."
                         : "Попробуйте другое название фильма, сериала или канала.", null, null);
@@ -1711,7 +1714,7 @@ public class MainActivity extends Activity {
     }
 
     private void renderSources() {
-        title("Источники", "Версия " + appVersion());
+        title("Настройки", "Версия " + appVersion());
         panelTitle("Подписка M3U", "link");
         LinearLayout playlist = panel();
         if (savedSource == null) {
@@ -1757,13 +1760,7 @@ public class MainActivity extends Activity {
         gap(content, 22);
         panelTitle("Телепрограмма", "guide");
         LinearLayout epg = panel();
-        Switch open = new Switch(this);
-        open.setText("Автопоиск в открытых источниках");
-        open.setTextColor(color(this, WHITE));
-        open.setTextSize(15);
-        open.setChecked(store.findPublicGuide());
-        open.setSwitchPadding(dp(this, 10));
-        open.setMinHeight(dp(this, 43));
+        Switch open = settingsSwitch("Автопоиск в открытых источниках", store.findPublicGuide());
         open.setOnCheckedChangeListener((button, checked) -> {
             store.setFindPublicGuide(checked);
             startGuide(false);
@@ -1801,6 +1798,13 @@ public class MainActivity extends Activity {
         content.addView(epg, MATCH, WRAP);
         gap(content, 22);
         panelTitle("Настройки плеера", "play");
+        Switch autoplay = settingsSwitch("Включать последний канал при запуске", store.playLastChannelOnLaunch());
+        autoplay.setOnCheckedChangeListener((button, checked) -> {
+            store.setPlayLastChannelOnLaunch(checked);
+            if (!checked) startupPlaybackPending = false;
+        });
+        content.addView(autoplay, MATCH, WRAP);
+        gap(content, 8);
         content.addView(action("Прозрачность поверх видео · " + store.playbackTransparency() + "%", "theme", false,
                 this::showPlaybackTransparency), MATCH, dp(this, 46));
         gap(content, 22);
@@ -1826,6 +1830,17 @@ public class MainActivity extends Activity {
         panelTitle("Оформление", "theme");
         int selected = Math.max(0, java.util.Arrays.asList(THEME_KEYS).indexOf(store.theme()));
         content.addView(action(THEME_NAMES[selected], "theme", false, this::showThemes), MATCH, dp(this, 46));
+    }
+
+    private Switch settingsSwitch(String label, boolean checked) {
+        Switch toggle = new Switch(this);
+        toggle.setText(label);
+        toggle.setTextColor(color(this, WHITE));
+        toggle.setTextSize(15);
+        toggle.setChecked(checked);
+        toggle.setSwitchPadding(dp(this, 10));
+        toggle.setMinHeight(dp(this, 43));
+        return toggle;
     }
 
     private void showTmdbSettings() {

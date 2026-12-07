@@ -1,6 +1,5 @@
 package ru.mehanik88.efir;
 
-import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.res.Configuration;
 import android.content.Context;
@@ -46,7 +45,7 @@ import java.util.Locale;
 import static ru.mehanik88.efir.Ui.*;
 
 @OptIn(markerClass = UnstableApi.class)
-public final class PlayerActivity extends Activity {
+public final class PlayerActivity extends ScaledActivity {
     private static final int PLAYBACK_MENU = 40;
     private static final String[] SCALE_NAMES = {"По размеру экрана", "Заполнить с обрезкой", "Растянуть"};
     private static final int[] SCALE_MODES = {AspectRatioFrameLayout.RESIZE_MODE_FIT,
