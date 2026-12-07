@@ -38,7 +38,3 @@ IPTV-плеер для Android 9 (API 28) и новее. Интерфейс на
 ## Релизы
 
 APK и описания версий доступны в [GitHub Releases](https://github.com/mehanik88/Efir/releases).
-
-Для выпуска новой версии обновите `versionName` и `versionCode` в `app/build.gradle`, добавьте раздел `## X.Y.Z` в `docs/DEVELOPMENT.md` и отправьте тег `vX.Y.Z`. GitHub Actions соберёт APK и приложит его к релизу вместе с описанием изменений.
-
-Если сборка тега остановилась из-за настройки процесса выпуска, исправление можно отправить в ветку `release/vX.Y.Z`. GitHub Actions заново соберёт исходники неизменённого тега `vX.Y.Z`.
