@@ -98,25 +98,6 @@ final class LiveBrowser {
         channelRows.list.setId(View.generateViewId());
         channelRows.list.setNextFocusLeftId(groupRows.list.getId());
         groupRows.list.setNextFocusRightId(channelRows.list.getId());
-        channelRows.list.setOnKeyListener((view, keyCode, event) -> {
-            if (event.getAction() != KeyEvent.ACTION_DOWN) return false;
-            if (keyCode == KeyEvent.KEYCODE_DPAD_LEFT && groupRows.getCount() > 0) {
-                if (groupRows.list.requestFocus() && groupRows.selected >= 0) groupRows.list.setSelection(groupRows.selected);
-                return true;
-            }
-            int count = channelRows.getCount();
-            if (count < 2) return false;
-            int position = channelRows.list.getSelectedItemPosition();
-            if (keyCode == KeyEvent.KEYCODE_DPAD_DOWN && position == count - 1) {
-                channelRows.list.setSelection(0);
-                return true;
-            }
-            if (keyCode == KeyEvent.KEYCODE_DPAD_UP && position == 0) {
-                channelRows.list.setSelection(count - 1);
-                return true;
-            }
-            return false;
-        });
         channelRows.list.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
             @Override public void onItemSelected(AdapterView<?> parent, View view, int position, long id) {
                 if (parent.hasFocus() && !parent.isInTouchMode() && position >= 0 && position < channelRows.getCount()) {
@@ -157,17 +138,55 @@ final class LiveBrowser {
             if (programmeRows.list.isInTouchMode()) showProgramme.accept(selected, programmeRows.getItem(position));
             else play.accept(selected);
         });
+        channelRows.list.setOnKeyListener((view, keyCode, event) -> {
+            if (event.getAction() != KeyEvent.ACTION_DOWN) return false;
+            if (keyCode == KeyEvent.KEYCODE_DPAD_LEFT) {
+                focusRow(groupRows, groupRows.selected);
+                return true;
+            }
+            if (keyCode == KeyEvent.KEYCODE_DPAD_RIGHT) {
+                if (programmeRows.getCount() > 0) programmeRows.list.requestFocus();
+                else if (refresh != null && refresh.isEnabled()) refresh.requestFocus();
+                else if (watch.isShown()) watch.requestFocus();
+                return true;
+            }
+            return false;
+        });
+        programmeRows.list.setOnKeyListener((view, keyCode, event) -> {
+            if (event.getAction() != KeyEvent.ACTION_DOWN || keyCode != KeyEvent.KEYCODE_DPAD_LEFT) return false;
+            focusCurrentChannel();
+            return true;
+        });
+        watch.setOnKeyListener(this::returnToChannels);
+        if (refresh != null) refresh.setOnKeyListener(this::returnToChannels);
+        groupRows.list.setOnKeyListener((view, keyCode, event) -> {
+            if (event.getAction() != KeyEvent.ACTION_DOWN || keyCode != KeyEvent.KEYCODE_DPAD_RIGHT) return false;
+            focusCurrentChannel();
+            return true;
+        });
     }
 
     View view() { return root; }
 
-    void focusChannel(int index) {
-        channelRows.list.requestFocus();
-        if (index >= 0) channelRows.list.setSelection(index);
+    private boolean returnToChannels(View view, int key, KeyEvent event) {
+        if (event.getAction() != KeyEvent.ACTION_DOWN || key != KeyEvent.KEYCODE_DPAD_LEFT) return false;
+        if (view == watch && refresh != null && refresh.isEnabled()) refresh.requestFocus();
+        else focusCurrentChannel();
+        return true;
     }
 
+    private void focusRow(Rows<?> rows, int position) {
+        if (rows.getCount() == 0) return;
+        rows.list.requestFocus();
+        if (position >= 0) rows.list.setSelection(position);
+    }
+
+    void setNavigationTarget(int id) { groupRows.list.setNextFocusLeftId(id); }
+
+    void focusGroups() { focusRow(groupRows, groupRows.selected); }
+
     void focusCurrentChannel() {
-        focusChannel(channelRows.selected);
+        focusRow(channelRows, channelRows.selected);
     }
 
     void setPanelTransparency(int percent) {
@@ -190,9 +209,11 @@ final class LiveBrowser {
         boolean changed = next != selected;
         selected = next;
         groupRows.set(groups, groupIndex, false);
-        channelRows.set(channels, channelIndex, refreshRows);
-        if (channelIndex >= 0 && (changed || channelIndex < channelRows.list.getFirstVisiblePosition()
-                || channelIndex > channelRows.list.getLastVisiblePosition())) channelRows.list.setSelection(channelIndex);
+        boolean sameChannels = channelRows.items.equals(channels);
+        int position = channelRows.selected;
+        if (!sameChannels || position < 0 || channelRows.index(position) != channelIndex) position = channelIndex;
+        channelRows.set(channels, position, refreshRows);
+        if (position >= 0 && (!sameChannels || changed)) channelRows.list.setSelection(position);
         updateSchedule(changed, refreshRows);
         if (refresh != null) {
             refresh.setEnabled(!updating);
@@ -247,7 +268,11 @@ final class LiveBrowser {
         list.setDivider(null);
         list.setDividerHeight(dp(context, 3));
         list.setItemsCanFocus(false);
-        list.setSelector(background(context, android.graphics.Color.TRANSPARENT, 9, MINT));
+        android.graphics.drawable.Drawable focus = background(context, android.graphics.Color.TRANSPARENT, 9, MINT);
+        android.graphics.drawable.Drawable clear = new android.graphics.drawable.ColorDrawable(android.graphics.Color.TRANSPARENT);
+        if (adapter.station != null) list.setVerticalScrollBarEnabled(false);
+        list.setSelector(clear);
+        list.setOnFocusChangeListener((view, focused) -> list.setSelector(focused ? focus : clear));
         list.setDrawSelectorOnTop(true);
         list.setOnItemClickListener((parent, view, position, id) -> select.accept(position));
         list.setAdapter(adapter);
@@ -308,8 +333,13 @@ final class LiveBrowser {
             return position == selected ? background(context, MINT_PANEL, 9, BORDER) : null;
         }
 
-        @Override public int getCount() { return items.size(); }
-        @Override public T getItem(int position) { return items.get(position); }
+        int index(int position) { return items.isEmpty() ? -1 : position % items.size(); }
+
+        @Override public int getCount() {
+            return station != null && items.size() > 1 ? Integer.MAX_VALUE : items.size();
+        }
+
+        @Override public T getItem(int position) { return items.get(index(position)); }
         @Override public long getItemId(int position) { return position; }
 
         @Override public View getView(int position, View recycled, ViewGroup parent) {

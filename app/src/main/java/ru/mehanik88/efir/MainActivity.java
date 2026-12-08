@@ -44,6 +44,7 @@ import android.widget.Switch;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import androidx.recyclerview.widget.AsyncDifferConfig;
 import androidx.recyclerview.widget.DiffUtil;
 import androidx.recyclerview.widget.GridLayoutManager;
 import androidx.recyclerview.widget.ListAdapter;
@@ -95,6 +96,9 @@ public class MainActivity extends ScaledActivity {
     private final Runnable visibleArtwork = this::requestVisibleArtwork;
     private boolean metadataRefreshQueued;
     private boolean tmdbImporting;
+    private static final int EXPORT_CONFIGURATION = 43, IMPORT_CONFIGURATION = 44;
+    private boolean configurationWorking;
+    private final int liveTabId = View.generateViewId();
     private long lastRemoteInput;
     private Airing.Entry openBroadcast;
     private Runnable refreshBroadcastRatings;
@@ -144,6 +148,9 @@ public class MainActivity extends ScaledActivity {
     private RecyclerView guideList;
     private GridLayoutManager guideLayout;
     private GuideCards guideCards;
+    private LiveCards liveCards;
+    private final List<Runnable> pendingWatchDiffs = new ArrayList<>();
+    private boolean watchRefreshPending;
     private List<GuideItem> guideItems;
     private EditText searchField;
     private long nextProgressLog;
@@ -242,21 +249,35 @@ public class MainActivity extends ScaledActivity {
         guideLayout = new GridLayoutManager(this, 1);
         guideLayout.setSpanSizeLookup(new GridLayoutManager.SpanSizeLookup() {
             @Override public int getSpanSize(int position) { return position == 0 ? gridColumns : 1; }
+            @Override public int getSpanIndex(int position, int count) {
+                return position == 0 ? 0 : (position - 1) % count;
+            }
+            @Override public int getSpanGroupIndex(int position, int count) {
+                return position == 0 ? 0 : 1 + (position - 1) / count;
+            }
         });
         guideList.setLayoutManager(guideLayout);
         guideCards = new GuideCards();
+        liveCards = new LiveCards();
         guideList.setAdapter(guideCards);
         guideList.addOnScrollListener(new RecyclerView.OnScrollListener() {
             @Override public void onScrolled(RecyclerView list, int dx, int dy) {
-                if (dy == 0 || tab != WATCH || playlistMode) return;
+                if (tab != WATCH || playlistMode) return;
+                resumeWatchUpdates();
+                if (dy == 0) return;
                 handler.removeCallbacks(visibleArtwork);
-                handler.postDelayed(visibleArtwork, 200);
+                handler.postDelayed(visibleArtwork, 250);
+            }
+
+            @Override public void onScrollStateChanged(RecyclerView list, int state) {
+                if (state == RecyclerView.SCROLL_STATE_IDLE) resumeWatchUpdates();
             }
         });
         page.addView(guideList, new LinearLayout.LayoutParams(MATCH, 0, 1));
         liveBrowser = new LiveBrowser(this, channelLogos, this::selectLiveGroup,
                 channel -> liveChannel = LiveBrowser.channelKey(channel),
                 this::play, this::showGuideProgramme, () -> startGuide(true), playbackMenu());
+        liveBrowser.setNavigationTarget(liveTabId);
         View browser = liveBrowser.view();
         browser.setVisibility(View.GONE);
         page.addView(browser, new LinearLayout.LayoutParams(MATCH, 0, 1));
@@ -347,6 +368,24 @@ public class MainActivity extends ScaledActivity {
         handler.postDelayed(metadataRefresh, METADATA_REFRESH_DELAY);
     }
 
+    private boolean watchLayoutFrozen() {
+        return tab == WATCH && !playlistMode && guideList.isShown()
+                && (guideLayout.findFirstVisibleItemPosition() > 0
+                || guideList.getScrollState() != RecyclerView.SCROLL_STATE_IDLE
+                || SystemClock.uptimeMillis() - lastRemoteInput < REMOTE_IDLE_DELAY);
+    }
+
+    private void resumeWatchUpdates() {
+        if (tab == WATCH && guideLayout.findFirstVisibleItemPosition() <= 0
+                && (watchRefreshPending || !pendingWatchDiffs.isEmpty())) queueMetadataRefresh();
+    }
+
+    private void applyWatchDiffs() {
+        List<Runnable> ready = new ArrayList<>(pendingWatchDiffs);
+        pendingWatchDiffs.clear();
+        ready.forEach(Runnable::run);
+    }
+
     private void refreshMetadata() {
         metadataRefreshQueued = false;
         if (!visible) return;
@@ -355,6 +394,7 @@ public class MainActivity extends ScaledActivity {
             queueMetadataRefresh();
             return;
         }
+        if (!watchLayoutFrozen()) applyWatchDiffs();
         if (showingGuide()) render(true);
         if (refreshGuideProgramme != null) refreshGuideProgramme.run();
         if (refreshBroadcastRatings != null) refreshBroadcastRatings.run();
@@ -641,6 +681,7 @@ public class MainActivity extends ScaledActivity {
             int section = i;
             if (i > 0) gap(nav, 8);
             View button = sectionButton(this, section, tab, compactNav, !remoteLayout, () -> selectTab(section));
+            if (section == LIVE) button.setId(liveTabId);
             applyPanelOpacity(button);
             nav.addView(button, MATCH, dp(this, compactNav ? 48 : 66));
             if (i == tab && restoreFocus) button.requestFocus();
@@ -693,9 +734,20 @@ public class MainActivity extends ScaledActivity {
     }
 
     private void render(boolean preservePosition) {
+        if (preservePosition && watchLayoutFrozen()) {
+            watchRefreshPending = true;
+            return;
+        }
+        watchRefreshPending = false;
+        if (!preservePosition) {
+            // Invalidate diffs for the previous filter/category before applying the new view.
+            guideCards.submitList(null);
+            applyWatchDiffs();
+        }
         if (playbackMenu()) liveBrowser.setPanelTransparency(store.playbackTransparency());
         boolean browser = showLivePanes && tab == LIVE && catalog != null && !catalog.playlist.channels.isEmpty();
         boolean cards = !browser && catalog != null && showingGuide();
+        guideList.setVerticalScrollBarEnabled(tab != LIVE);
         liveBrowser.view().setVisibility(browser ? View.VISIBLE : View.GONE);
         guideList.setVisibility(cards ? View.VISIBLE : View.GONE);
         scroll.setVisibility(browser || cards ? View.GONE : View.VISIBLE);
@@ -709,6 +761,8 @@ public class MainActivity extends ScaledActivity {
         Object focusTag = previous != null && !previous.isInTouchMode() ? previous.getTag() : null;
         content.removeAllViews();
         if (cards) {
+            RecyclerView.Adapter<?> adapter = tab == LIVE ? liveCards : guideCards;
+            if (guideList.getAdapter() != adapter) guideList.setAdapter(adapter);
             guideItems = new ArrayList<>();
             guideItems.add(GuideItem.HEADER);
         }
@@ -718,7 +772,12 @@ public class MainActivity extends ScaledActivity {
             default: renderSources();
         }
         if (cards) {
-            guideCards.submitList(guideItems, preservePosition ? null : () -> guideList.scrollToPosition(0));
+            if (tab == LIVE) {
+                liveCards.replace(guideItems);
+                if (!preservePosition) guideList.scrollToPosition(0);
+            } else {
+                guideCards.submitList(guideItems, preservePosition ? null : () -> guideList.scrollToPosition(0));
+            }
             guideItems = null;
         }
         LinearLayout rendered = content;
@@ -931,6 +990,11 @@ public class MainActivity extends ScaledActivity {
 
     private void requestVisibleArtwork() {
         if (!visible || guideRestoring || tab != WATCH || playlistMode || !guideList.isShown()) return;
+        if (guideList.getScrollState() != RecyclerView.SCROLL_STATE_IDLE
+                || SystemClock.uptimeMillis() - lastRemoteInput < REMOTE_IDLE_DELAY) {
+            handler.postDelayed(visibleArtwork, REMOTE_IDLE_DELAY);
+            return;
+        }
         List<GuideItem> items = guideCards.getCurrentList();
         int first = Math.max(1, guideLayout.findFirstVisibleItemPosition());
         int last = Math.min(items.size() - 1, guideLayout.findLastVisibleItemPosition() + 2 * gridColumns);
@@ -976,7 +1040,7 @@ public class MainActivity extends ScaledActivity {
         @Override public boolean areContentsTheSame(GuideItem previous, GuideItem next) {
             if (previous.programme != next.programme || !previous.channelLogo.equals(next.channelLogo)
                     || !previous.scheduleStatus.equals(next.scheduleStatus)) return false;
-            if (next.programme != null && previous.now / DISPLAY_REFRESH != next.now / DISPLAY_REFRESH) return false;
+            if (next.programme != null && previous.now / 60_000L != next.now / 60_000L) return false;
             if (next.broadcast == null) return true;
             if (previous.source != next.source || previous.ratingState != next.ratingState) return false;
             Airing.Info a = previous.broadcast.info, b = next.broadcast.info;
@@ -987,7 +1051,7 @@ public class MainActivity extends ScaledActivity {
     };
 
     private final class GuideCards extends ListAdapter<GuideItem, RecyclerView.ViewHolder> {
-        GuideCards() { super(GUIDE_DIFF); }
+        GuideCards() { super(watchDifferConfig()); }
 
         @Override public int getItemViewType(int position) {
             GuideItem item = getItem(position);
@@ -995,27 +1059,63 @@ public class MainActivity extends ScaledActivity {
         }
 
         @Override public RecyclerView.ViewHolder onCreateViewHolder(ViewGroup parent, int type) {
-            if (type == 1) return new ChannelCard(guideCard(16));
             if (type == 2) return new BroadcastCard(guideCard(18));
-            FrameLayout frame = new FrameLayout(MainActivity.this);
-            RecyclerView.LayoutParams params = new RecyclerView.LayoutParams(MATCH, WRAP);
-            int inset = dp(MainActivity.this, 5);
-            params.setMargins(inset, 0, inset, 0);
-            frame.setLayoutParams(params);
-            return new RecyclerView.ViewHolder(frame) {};
+            return createLiveHolder(type);
         }
 
         @Override public void onBindViewHolder(RecyclerView.ViewHolder holder, int position) {
-            GuideItem item = getItem(position);
-            if (holder instanceof BroadcastCard) ((BroadcastCard) holder).bind(item);
-            else if (holder instanceof ChannelCard) ((ChannelCard) holder).bind(item);
-            else {
-                FrameLayout frame = (FrameLayout) holder.itemView;
-                if (guideHeader.getParent() == frame) return;
-                if (guideHeader.getParent() instanceof ViewGroup) ((ViewGroup) guideHeader.getParent()).removeView(guideHeader);
-                frame.addView(guideHeader, MATCH, WRAP);
-            }
+            if (holder instanceof BroadcastCard) ((BroadcastCard) holder).bind(getItem(position));
+            else bindGuideHeader(holder);
         }
+    }
+
+    @android.annotation.SuppressLint("RestrictedApi")
+    private AsyncDifferConfig<GuideItem> watchDifferConfig() {
+        return new AsyncDifferConfig.Builder<>(GUIDE_DIFF).setMainThreadExecutor(update -> handler.post(() -> {
+            if (watchLayoutFrozen()) pendingWatchDiffs.add(update);
+            else update.run();
+        })).build();
+    }
+
+    private final class LiveCards extends RecyclerView.Adapter<RecyclerView.ViewHolder> {
+        private List<GuideItem> items = java.util.Collections.emptyList();
+
+        LiveCards() { setHasStableIds(true); }
+
+        void replace(List<GuideItem> next) {
+            items = next;
+            notifyDataSetChanged();
+        }
+
+        @Override public int getItemCount() { return items.size() > 2 ? Integer.MAX_VALUE : items.size(); }
+        @Override public long getItemId(int position) { return position; }
+        @Override public int getItemViewType(int position) { return position == 0 ? 0 : 1; }
+
+        @Override public RecyclerView.ViewHolder onCreateViewHolder(ViewGroup parent, int type) {
+            return createLiveHolder(type);
+        }
+
+        @Override public void onBindViewHolder(RecyclerView.ViewHolder holder, int position) {
+            if (position == 0) bindGuideHeader(holder);
+            else ((ChannelCard) holder).bind(items.get(1 + (position - 1) % (items.size() - 1)));
+        }
+    }
+
+    private RecyclerView.ViewHolder createLiveHolder(int type) {
+        if (type == 1) return new ChannelCard(guideCard(16));
+        FrameLayout frame = new FrameLayout(this);
+        RecyclerView.LayoutParams params = new RecyclerView.LayoutParams(MATCH, WRAP);
+        int inset = dp(this, 5);
+        params.setMargins(inset, 0, inset, 0);
+        frame.setLayoutParams(params);
+        return new RecyclerView.ViewHolder(frame) {};
+    }
+
+    private void bindGuideHeader(RecyclerView.ViewHolder holder) {
+        FrameLayout frame = (FrameLayout) holder.itemView;
+        if (guideHeader.getParent() == frame) return;
+        if (guideHeader.getParent() instanceof ViewGroup) ((ViewGroup) guideHeader.getParent()).removeView(guideHeader);
+        frame.addView(guideHeader, MATCH, WRAP);
     }
 
     private LinearLayout guideCard(int radius) {
@@ -1281,6 +1381,11 @@ public class MainActivity extends ScaledActivity {
         int key = event.getKeyCode();
         if (event.getAction() == KeyEvent.ACTION_DOWN && (key >= KeyEvent.KEYCODE_DPAD_UP && key <= KeyEvent.KEYCODE_DPAD_CENTER
                 || key == KeyEvent.KEYCODE_ENTER || key == KeyEvent.KEYCODE_NUMPAD_ENTER)) lastRemoteInput = SystemClock.uptimeMillis();
+        if (event.getAction() == KeyEvent.ACTION_DOWN && key == KeyEvent.KEYCODE_DPAD_RIGHT
+                && nav.hasFocus() && liveBrowser.view().isShown()) {
+            liveBrowser.focusGroups();
+            return true;
+        }
         if (remoteLayout && (key == KeyEvent.KEYCODE_DPAD_CENTER || key == KeyEvent.KEYCODE_ENTER
                 || key == KeyEvent.KEYCODE_NUMPAD_ENTER)) {
             View focus = getCurrentFocus();
@@ -1724,6 +1829,11 @@ public class MainActivity extends ScaledActivity {
         content.addView(action("Масштаб интерфейса · " + uiScale() + "%", "theme", false,
                 () -> showDisplaySlider(true)), MATCH, dp(this, 46));
         gap(content, 22);
+        panelTitle("Резервная копия", "file");
+        content.addView(action("Сохранить конфигурацию", "file", false, this::exportConfiguration), MATCH, dp(this, 46));
+        gap(content, 8);
+        content.addView(action("Восстановить конфигурацию", "file", false, this::chooseConfiguration), MATCH, dp(this, 46));
+        gap(content, 22);
         panelTitle("Подписка M3U", "link");
         LinearLayout playlist = panel();
         if (savedSource == null) {
@@ -2080,6 +2190,67 @@ public class MainActivity extends ScaledActivity {
         if (catalog == null || catalog.playlist.channels.isEmpty()) render(true);
     }
 
+    private void exportConfiguration() {
+        if (configurationWorking || catalogWorking) return;
+        showDialog(dialogBuilder().setTitle("Сохранить конфигурацию")
+                .setMessage("Архив содержит настройки, плейлист с адресом подписки и токен TMDB, если он подключён. Храните архив в личной папке.")
+                .setNegativeButton("Отмена", null)
+                .setPositiveButton("Выбрать папку", (dialog, button) -> {
+                    Intent picker = new Intent(Intent.ACTION_CREATE_DOCUMENT).setType("application/zip")
+                            .addCategory(Intent.CATEGORY_OPENABLE).putExtra(Intent.EXTRA_TITLE, "Efir-config.zip");
+                    try {
+                        startActivityForResult(picker, EXPORT_CONFIGURATION);
+                    } catch (android.content.ActivityNotFoundException ignored) {
+                        Toast.makeText(this, "На устройстве нет приложения для сохранения файлов.", Toast.LENGTH_LONG).show();
+                    }
+                }).create());
+    }
+
+    private void chooseConfiguration() {
+        if (configurationWorking || catalogWorking) return;
+        showDialog(dialogBuilder().setTitle("Восстановить конфигурацию")
+                .setMessage("Настройки будут заменены данными из архива. Если в архиве есть плейлист, он заменит текущий.")
+                .setNegativeButton("Отмена", null)
+                .setPositiveButton("Выбрать файл", (dialog, button) -> pickDocument(IMPORT_CONFIGURATION, "*/*")).create());
+    }
+
+    private void transferConfiguration(Uri uri, boolean restore) {
+        if (configurationWorking || catalogWorking) return;
+        configurationWorking = true;
+        if (restore) catalogWorking = true;
+        Store.Source previous = store.source();
+        catalogWorker.execute(() -> {
+            String message;
+            boolean success;
+            try {
+                if (restore) store.importConfiguration(uri, previous);
+                else store.exportConfiguration(uri);
+                message = restore ? "Конфигурация восстановлена." : "Конфигурация сохранена.";
+                success = true;
+            } catch (IOException | SecurityException error) {
+                String detail = error.getMessage();
+                message = detail != null && detail.matches("(?s).*[А-Яа-яЁё].*") ? detail
+                        : restore ? "Не удалось восстановить конфигурацию." : "Не удалось сохранить конфигурацию.";
+                success = false;
+            }
+            String result = message;
+            boolean restored = restore && success;
+            runOnUiThread(() -> {
+                if (isDestroyed() || isFinishing()) return;
+                configurationWorking = false;
+                if (restore) catalogWorking = false;
+                Toast.makeText(this, result, Toast.LENGTH_LONG).show();
+                if (restored) {
+                    filmCatalog.metadataSettingsChanged();
+                    syncCatalog();
+                    guideRefresh = store.guideRefresh();
+                    if (catalog != null) startGuide(false);
+                    recreate();
+                }
+            });
+        });
+    }
+
     private void chooseFile() {
         if (!catalogWorking) pickDocument(FILE_PICKER, "*/*");
     }
@@ -2099,6 +2270,10 @@ public class MainActivity extends ScaledActivity {
         super.onActivityResult(requestCode, resultCode, result);
         if (resultCode != RESULT_OK || result == null || result.getData() == null) return;
         Uri uri = result.getData();
+        if (requestCode == IMPORT_CONFIGURATION || requestCode == EXPORT_CONFIGURATION) {
+            transferConfiguration(uri, requestCode == IMPORT_CONFIGURATION);
+            return;
+        }
         if (requestCode == TMDB_FILE_PICKER) {
             importTmdbToken(uri);
             return;

@@ -9,9 +9,11 @@ import android.util.AtomicFile;
 
 import org.json.JSONArray;
 import org.json.JSONException;
+import org.json.JSONObject;
 
 import java.io.BufferedReader;
 import java.io.BufferedWriter;
+import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileNotFoundException;
@@ -34,6 +36,9 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipInputStream;
+import java.util.zip.ZipOutputStream;
 
 final class Store {
     private static final long PLAYLIST_LIMIT = 40L * 1024 * 1024;
@@ -277,14 +282,133 @@ final class Store {
         }
     }
 
+    void exportConfiguration(Uri uri) throws IOException {
+        JSONObject data = new JSONObject();
+        Source source;
+        InputStream playlist;
+        synchronized (CATALOG_LOCK) {
+            source = source();
+            try {
+                data.put("format", 1).put("tmdb_read_token", tmdbToken()).put("theme", theme())
+                        .put("ui_scale_percent", preferences.getInt("ui_scale_percent", 100))
+                        .put("play_last_channel_on_launch", playLastChannelOnLaunch())
+                        .put("video_scale", videoScale()).put("playback_transparency", playbackTransparency())
+                        .put("airing_time_order", airingTimeOrder()).put("airing_rating_source", airingRatingSource())
+                        .put("manual_guide", manualGuide()).put("guide_refresh", guideRefresh().name())
+                        .put("public_guide", findPublicGuide());
+                if (source != null) {
+                    data.put("playlist", new JSONObject().put("address", source.address)
+                            .put("base", source.base).put("name", source.name)
+                            .put("recent", new JSONArray(recentChannelKeys(source.id))));
+                }
+            } catch (JSONException error) {
+                throw new IOException("Не удалось подготовить конфигурацию.", error);
+            }
+            playlist = source == null ? null : new FileInputStream(new File(directory, source.file));
+        }
+        try (InputStream input = playlist; java.io.OutputStream destination = context.getContentResolver().openOutputStream(uri, "wt")) {
+            if (destination == null) throw new IOException("Не удалось открыть файл для записи.");
+            try (ZipOutputStream zip = new ZipOutputStream(destination)) {
+                zip.putNextEntry(new ZipEntry("settings.json"));
+                zip.write(data.toString().getBytes(StandardCharsets.UTF_8));
+                zip.closeEntry();
+                if (input != null) {
+                    zip.putNextEntry(new ZipEntry("playlist.m3u"));
+                    copyLimited(input, zip, PLAYLIST_LIMIT);
+                    zip.closeEntry();
+                }
+            }
+        }
+    }
+
+    void importConfiguration(Uri uri, Source previous) throws IOException {
+        try (InputStream input = context.getContentResolver().openInputStream(uri)) {
+            if (input == null) throw new IOException("Не удалось открыть резервную копию.");
+            try (ZipInputStream zip = new ZipInputStream(input)) {
+                requireBackupEntry(zip, "settings.json");
+                ByteArrayOutputStream json = new ByteArrayOutputStream();
+                copyLimited(zip, json, 256 * 1024);
+                JSONObject data = new JSONObject(new String(json.toByteArray(), StandardCharsets.UTF_8));
+                if (data.getInt("format") != 1) throw new IOException("Формат резервной копии не поддерживается.");
+                Consumer<SharedPreferences.Editor> settings = backupSettings(data);
+                if (!data.has("playlist")) {
+                    SharedPreferences.Editor editor = preferences.edit();
+                    settings.accept(editor);
+                    if (!editor.commit()) throw new IOException("Не удалось сохранить конфигурацию.");
+                    return;
+                }
+                JSONObject source = data.getJSONObject("playlist");
+                String address = source.getString("address");
+                String base = source.getString("base");
+                if ((!address.isEmpty() && Playlist.resolve("", address).isEmpty())
+                        || (!base.isEmpty() && Playlist.resolve("", base).isEmpty())) {
+                    throw new IOException("Некорректный адрес подписки.");
+                }
+                String id = UUID.randomUUID().toString();
+                String recent = source.getJSONArray("recent").toString();
+                requireBackupEntry(zip, "playlist.m3u");
+                savePlaylist(id, address, base, source.getString("name"), zip, previous, editor -> {
+                    settings.accept(editor);
+                    editor.putString("recent_channels_" + id, recent);
+                });
+            }
+        } catch (JSONException error) {
+            throw new IOException("Не удалось прочитать конфигурацию.", error);
+        }
+    }
+
+    private static Consumer<SharedPreferences.Editor> backupSettings(JSONObject data) throws JSONException, IOException {
+        String token = data.getString("tmdb_read_token");
+        String theme = data.getString("theme");
+        String guide = data.getString("manual_guide");
+        String interval = data.getString("guide_refresh");
+        int scale = data.getInt("ui_scale_percent");
+        int video = data.getInt("video_scale");
+        int transparency = data.getInt("playback_transparency");
+        int time = data.getInt("airing_time_order");
+        int rating = data.getInt("airing_rating_source");
+        boolean autoplay = data.getBoolean("play_last_channel_on_launch");
+        boolean publicGuide = data.getBoolean("public_guide");
+        if ((!token.isEmpty() && TmdbToken.parse(token).isEmpty()) || !java.util.Arrays.asList("day", "night", "system").contains(theme)
+                || (!guide.isEmpty() && Playlist.resolve("", guide).isEmpty())
+                || scale < 100 || scale > 200 || video < 0 || video > 2 || transparency < 0 || transparency > 70
+                || time < 0 || time > 2 || (rating != 3 && rating != 4)) {
+            throw new IOException("Некорректные настройки в резервной копии.");
+        }
+        return editor -> editor.putString("tmdb_read_token", token).putString("theme", theme)
+                .putString("manual_guide", guide).putString("guide_refresh", interval)
+                .putInt("ui_scale_percent", scale).putInt("video_scale", video).putInt("playback_transparency", transparency)
+                .putInt("airing_time_order", time).putInt("airing_rating_source", rating)
+                .putBoolean("play_last_channel_on_launch", autoplay).putBoolean("public_guide", publicGuide);
+    }
+
+    private static void requireBackupEntry(ZipInputStream zip, String name) throws IOException {
+        ZipEntry entry = zip.getNextEntry();
+        if (entry == null || !entry.getName().equals(name)) throw new IOException("Неполная резервная копия.");
+    }
+
+    private static void copyLimited(InputStream input, java.io.OutputStream output, long limit) throws IOException {
+        byte[] buffer = new byte[16384];
+        long total = 0;
+        for (int count; (count = input.read(buffer)) != -1;) {
+            total += count;
+            if (total > limit) throw new IOException("Файл превышает допустимый размер.");
+            output.write(buffer, 0, count);
+        }
+    }
+
     private Catalog savePlaylist(String id, String address, String base, String name, InputStream input, Source previous)
             throws IOException {
+        return savePlaylist(id, address, base, name, input, previous, editor -> {});
+    }
+
+    private Catalog savePlaylist(String id, String address, String base, String name, InputStream input, Source previous,
+                                 Consumer<SharedPreferences.Editor> settings) throws IOException {
         File destination = File.createTempFile("playlist-", ".m3u", directory);
         boolean saved = false;
         try {
             try (FileOutputStream output = new FileOutputStream(destination)) {
-                byte[] buffer = new byte[16384];
-                for (int count; (count = input.read(buffer)) != -1;) output.write(buffer, 0, count);
+                copyLimited(input, output, PLAYLIST_LIMIT);
                 output.getFD().sync();
             }
             Source source = new Source(id, address, base, destination.getName(), name, System.currentTimeMillis());
@@ -294,9 +418,12 @@ final class Store {
                 if (active == null ? previous != null : previous == null || !active.file.equals(previous.file)) {
                     throw new IOException("Плейлист уже изменён. Повторите обновление.");
                 }
-                if (!preferences.edit().putString("source_id", source.id).putString("address", source.address)
-                        .putString("base", source.base).putString("playlist_file", source.file).putString("name", source.name)
-                        .putLong("updated_at", source.updatedAt).commit()) throw new IOException("Не удалось сохранить плейлист.");
+                SharedPreferences.Editor editor = preferences.edit().putString("source_id", source.id)
+                        .putString("address", source.address).putString("base", source.base)
+                        .putString("playlist_file", source.file).putString("name", source.name)
+                        .putLong("updated_at", source.updatedAt);
+                settings.accept(editor);
+                if (!editor.commit()) throw new IOException("Не удалось сохранить плейлист.");
                 currentCatalog = catalog;
                 saved = true;
                 if (previous != null) {
