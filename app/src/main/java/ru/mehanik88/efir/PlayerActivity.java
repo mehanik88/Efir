@@ -451,13 +451,13 @@ public final class PlayerActivity extends ScaledActivity {
     }
 
     private void showScale() {
-        new AlertDialog.Builder(this).setTitle("Размер изображения").setSingleChoiceItems(SCALE_NAMES, scale, (dialog, selected) -> {
+        showDialog(dialogBuilder().setTitle("Размер изображения").setSingleChoiceItems(SCALE_NAMES, scale, (dialog, selected) -> {
             scale = selected;
             store.setVideoScale(selected);
             surface.setResizeMode(SCALE_MODES[selected]);
             dialog.dismiss();
             surface.showController();
-        }).setNegativeButton("Закрыть", null).show();
+        }).setNegativeButton("Закрыть", null).create());
     }
 
     private void applyFullScreen() {

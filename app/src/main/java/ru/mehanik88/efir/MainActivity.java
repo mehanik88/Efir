@@ -593,7 +593,7 @@ public class MainActivity extends ScaledActivity {
         if (searching && tab != SOURCES) {
             toolbar.addView(iconButton("back", "Закрыть поиск", this::closeSearch), dp(this, 44), dp(this, 44));
             gap(toolbar, 8);
-            searchField = field(tab == LIVE ? "Поиск канала или передачи" : "Поиск фильма или сериала");
+            searchField = field(this, tab == LIVE ? "Поиск канала или передачи" : "Поиск фильма или сериала");
             searchField.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_CAP_SENTENCES);
             searchField.setText(query);
             searchField.setImeOptions(EditorInfo.IME_ACTION_SEARCH);
@@ -1108,7 +1108,7 @@ public class MainActivity extends ScaledActivity {
 
     private final class CardCover {
         final FrameLayout frame = new FrameLayout(MainActivity.this);
-        final ImageView poster = picture("", ImageView.ScaleType.CENTER_CROP);
+        final ImageView poster = picture(MainActivity.this, "", ImageView.ScaleType.CENTER_CROP);
         private Ui.Artwork placeholder;
         private Airing.Kind kind;
 
@@ -1146,27 +1146,29 @@ public class MainActivity extends ScaledActivity {
     }
 
     private void showBroadcast(Airing.Entry entry) {
+        AlertDialog.Builder builder = dialogBuilder();
+        Context ui = builder.getContext();
         Airing.Info info = entry.info;
-        ScrollView scrollDescription = new ScrollView(this);
-        LinearLayout details = column(this);
+        ScrollView scrollDescription = new ScrollView(ui);
+        LinearLayout details = column(ui);
         padding(details, 22, 8, 22, 12);
-        LinearLayout heading = row(this);
+        LinearLayout heading = row(ui);
         heading.setGravity(Gravity.TOP);
-        heading.addView(cover(entry), dp(this, 86), dp(this, 126));
+        heading.addView(cover(entry), dp(ui, 86), dp(ui, 126));
         gap(heading, 14);
-        LinearLayout labels = column(this);
+        LinearLayout labels = column(ui);
         String kind = info.kind == Airing.Kind.SERIES ? "Сериал" : "Фильм";
-        labels.addView(text(this, info.year > 0 ? kind + " · " + info.year : kind, 15, WHITE, 700), MATCH, WRAP);
+        labels.addView(text(ui, info.year > 0 ? kind + " · " + info.year : kind, 15, WHITE, 700), MATCH, WRAP);
         gap(labels, 7);
-        labels.addView(ChannelLogo.heading(this, channelLogos, entry.channel.title, guide.logo(entry.channel), entry.channel.logo), MATCH, WRAP);
-        labels.addView(text(this, programmeTime(entry.programme), 14, SECONDARY, 500), MATCH, WRAP);
+        labels.addView(ChannelLogo.heading(ui, channelLogos, entry.channel.title, guide.logo(entry.channel), entry.channel.logo), MATCH, WRAP);
+        labels.addView(text(ui, programmeTime(entry.programme), 14, SECONDARY, 500), MATCH, WRAP);
         gap(labels, 7);
-        labels.addView(text(this, airTime(entry.programme, System.currentTimeMillis()), 13, MUTED, 500), MATCH, WRAP);
+        labels.addView(text(ui, airTime(entry.programme, System.currentTimeMillis()), 13, MUTED, 500), MATCH, WRAP);
         heading.addView(labels, new LinearLayout.LayoutParams(0, WRAP, 1));
         details.addView(heading, MATCH, WRAP);
         gap(details, 10);
-        TextView imdb = text(this, "", 14, SECONDARY, 500);
-        TextView kp = text(this, "", 14, SECONDARY, 500);
+        TextView imdb = text(ui, "", 14, SECONDARY, 500);
+        TextView kp = text(ui, "", 14, SECONDARY, 500);
         details.addView(imdb, MATCH, WRAP);
         gap(details, 5);
         details.addView(kp, MATCH, WRAP);
@@ -1179,7 +1181,7 @@ public class MainActivity extends ScaledActivity {
         };
         refreshBroadcastRatings.run();
         gap(details, 14);
-        details.addView(text(this, info.description.isEmpty() ? "Описание пока недоступно" : info.description, 15, SECONDARY, 400), MATCH, WRAP);
+        details.addView(text(ui, info.description.isEmpty() ? "Описание пока недоступно" : info.description, 15, SECONDARY, 400), MATCH, WRAP);
         if (!info.source.isEmpty()) {
             gap(details, 9);
             String host = Uri.parse(info.source).getHost();
@@ -1187,7 +1189,7 @@ public class MainActivity extends ScaledActivity {
                     : "commons.wikimedia.org".equals(host) ? "Wikimedia Commons" : "www.tvmaze.com".equals(host) ? "TVmaze"
                     : "www.stremio.com".equals(host) ? "Cinemeta" : "rutube.ru".equals(host) ? "Rutube"
                     : "www.themoviedb.org".equals(host) ? "TMDB" : "Источник данных";
-            TextView attribution = text(this, credit, 13, MINT, 500);
+            TextView attribution = text(ui, credit, 13, MINT, 500);
             padding(attribution, 8, 10, 8, 10);
             click(attribution, PANEL, 8, BORDER, () -> {
                 try { startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(info.source))); }
@@ -1198,12 +1200,12 @@ public class MainActivity extends ScaledActivity {
             details.addView(attribution, WRAP, WRAP);
         }
         scrollDescription.addView(details, MATCH, WRAP);
-        new AlertDialog.Builder(this).setTitle(info.name).setView(scrollDescription).setNegativeButton("Закрыть", null)
+        showDialog(builder.setTitle(info.name).setView(scrollDescription).setNegativeButton("Закрыть", null)
                 .setOnDismissListener(dialog -> {
                     openBroadcast = null;
                     refreshBroadcastRatings = null;
                 })
-                .setPositiveButton("Смотреть эфир", (dialog, button) -> play(entry.channel)).show();
+                .setPositiveButton("Смотреть эфир", (dialog, button) -> play(entry.channel)).create());
     }
 
     private static String cardRatings(Airing.Entry entry, Airing.Sort source, RatingState state) {
@@ -1300,7 +1302,7 @@ public class MainActivity extends ScaledActivity {
             labels[i] = options[i].label;
             if ((ratings ? ratingSource : timeOrder) == options[i]) checked = i;
         }
-        AlertDialog choices = new AlertDialog.Builder(this).setTitle(ratings ? "По рейтингу" : "По времени эфира")
+        AlertDialog choices = dialogBuilder().setTitle(ratings ? "По рейтингу" : "По времени эфира")
                 .setSingleChoiceItems(labels, checked, (dialog, selected) -> {
                     if (ratings) {
                         ratingSource = options[selected];
@@ -1318,19 +1320,19 @@ public class MainActivity extends ScaledActivity {
             choices.getListView().requestFocus();
             choices.getListView().setSelection(selection);
         });
-        choices.show();
+        showDialog(choices);
     }
 
     private void showThemes() {
         int selected = java.util.Arrays.asList(THEME_KEYS).indexOf(store.theme());
-        new AlertDialog.Builder(this).setTitle("Оформление").setSingleChoiceItems(THEME_NAMES, selected, (dialog, index) -> {
+        showDialog(dialogBuilder().setTitle("Оформление").setSingleChoiceItems(THEME_NAMES, selected, (dialog, index) -> {
             dialog.dismiss();
             String theme = THEME_KEYS[index];
             if (!theme.equals(store.theme())) {
                 store.setTheme(theme);
                 recreate();
             }
-        }).setNegativeButton("Закрыть", null).show();
+        }).setNegativeButton("Закрыть", null).create());
     }
 
     private void renderWatchItems(String term) {
@@ -1379,7 +1381,7 @@ public class MainActivity extends ScaledActivity {
         Playlist.Kind kind = show == null ? Playlist.Kind.MOVIE : show.lead.kind;
         card.addView(new Ui.Artwork(this, true, kind, MINT), new FrameLayout.LayoutParams(MATCH, MATCH));
         if (show != null && !show.lead.logo.isEmpty()) {
-            ImageView image = picture(show.lead.logo, ImageView.ScaleType.CENTER_CROP);
+            ImageView image = picture(this, show.lead.logo, ImageView.ScaleType.CENTER_CROP);
             card.addView(image, new FrameLayout.LayoutParams(MATCH, MATCH));
             View veil = new View(this);
             veil.setBackground(new GradientDrawable(GradientDrawable.Orientation.BL_TR, Ui.day(this)
@@ -1443,7 +1445,7 @@ public class MainActivity extends ScaledActivity {
         FrameLayout image = new FrameLayout(this);
         int accent = show.lead.kind == Playlist.Kind.SERIES ? 0xffaeb9fc : MINT;
         image.addView(new Ui.Artwork(this, false, show.lead.kind, accent), MATCH, MATCH);
-        image.addView(picture(show.lead.logo, ImageView.ScaleType.CENTER_CROP), MATCH, MATCH);
+        image.addView(picture(this, show.lead.logo, ImageView.ScaleType.CENTER_CROP), MATCH, MATCH);
         card.addView(image, MATCH, dp(this, 137));
         LinearLayout copy = column(this);
         padding(copy, 12, 11, 12, 12);
@@ -1525,10 +1527,10 @@ public class MainActivity extends ScaledActivity {
             LiveBrowser.Group group = groups.get(i);
             labels[i] = group.title + " · " + group.count;
         }
-        new AlertDialog.Builder(this).setTitle("Группы каналов").setSingleChoiceItems(labels, selected, (dialog, choice) -> {
+        showDialog(dialogBuilder().setTitle("Группы каналов").setSingleChoiceItems(labels, selected, (dialog, choice) -> {
             dialog.dismiss();
             selectLiveGroup(groups.get(choice).key);
-        }).setNegativeButton("Закрыть", null).show();
+        }).setNegativeButton("Закрыть", null).create());
     }
 
     private void renderLive() {
@@ -1662,33 +1664,37 @@ public class MainActivity extends ScaledActivity {
             rows.add(heading + "–" + format(CLOCK, item.end) + "\n" + item.title
                     + (description.isEmpty() ? "" : "\n" + description));
         }
-        LinearLayout channelHeading = ChannelLogo.heading(this, channelLogos, channel.title, guide.logo(channel), channel.logo);
+        AlertDialog.Builder builder = dialogBuilder();
+        Context ui = builder.getContext();
+        LinearLayout channelHeading = ChannelLogo.heading(ui, channelLogos, channel.title, guide.logo(channel), channel.logo);
         padding(channelHeading, 22, 12, 22, 6);
-        AlertDialog.Builder builder = new AlertDialog.Builder(this).setCustomTitle(channelHeading)
+        builder.setCustomTitle(channelHeading)
                 .setPositiveButton("Смотреть канал", (dialog, button) -> play(channel)).setNegativeButton("Закрыть", null);
         if (rows.isEmpty()) builder.setMessage(guide.scheduleStatus(channel, now, guideLoading(), guideCheckedAt > 0));
         else builder.setItems(rows.toArray(new String[0]), (dialog, which) -> {
             if (((AlertDialog) dialog).getListView().isInTouchMode()) showGuideProgramme(channel, upcoming.get(which));
             else play(channel);
         });
-        builder.show();
+        showDialog(builder.create());
     }
 
     private void showGuideProgramme(Playlist.Entry channel, Guide.Programme programme) {
-        ScrollView scrollDescription = new ScrollView(this);
-        LinearLayout details = column(this);
+        AlertDialog.Builder builder = dialogBuilder();
+        Context ui = builder.getContext();
+        ScrollView scrollDescription = new ScrollView(ui);
+        LinearLayout details = column(ui);
         padding(details, 22, 6, 22, 12);
-        details.addView(ChannelLogo.heading(this, channelLogos, channel.title, guide.logo(channel), channel.logo), MATCH, WRAP);
+        details.addView(ChannelLogo.heading(ui, channelLogos, channel.title, guide.logo(channel), channel.logo), MATCH, WRAP);
         gap(details, 7);
-        details.addView(text(this, format(UPDATED, programme.start) + "–" + format(CLOCK, programme.end),
+        details.addView(text(ui, format(UPDATED, programme.start) + "–" + format(CLOCK, programme.end),
                 13, MINT, 500), MATCH, WRAP);
-        ImageView poster = picture("", ImageView.ScaleType.FIT_CENTER);
-        LinearLayout.LayoutParams artwork = new LinearLayout.LayoutParams(MATCH, dp(this, 160));
-        artwork.topMargin = dp(this, 12);
+        ImageView poster = picture(ui, "", ImageView.ScaleType.FIT_CENTER);
+        LinearLayout.LayoutParams artwork = new LinearLayout.LayoutParams(MATCH, dp(ui, 160));
+        artwork.topMargin = dp(ui, 12);
         poster.setVisibility(View.GONE);
         details.addView(poster, artwork);
         gap(details, 12);
-        TextView description = text(this, "", 15, SECONDARY, 400);
+        TextView description = text(ui, "", 15, SECONDARY, 400);
         details.addView(description, MATCH, WRAP);
         scrollDescription.addView(details, MATCH, WRAP);
 
@@ -1708,13 +1714,16 @@ public class MainActivity extends ScaledActivity {
             }
         };
         refreshGuideProgramme.run();
-        new AlertDialog.Builder(this).setTitle(programme.title).setView(scrollDescription)
+        showDialog(builder.setTitle(programme.title).setView(scrollDescription)
                 .setOnDismissListener(dialog -> refreshGuideProgramme = null)
-                .setPositiveButton("Смотреть канал", (dialog, button) -> play(channel)).setNegativeButton("Закрыть", null).show();
+                .setPositiveButton("Смотреть канал", (dialog, button) -> play(channel)).setNegativeButton("Закрыть", null).create());
     }
 
     private void renderSources() {
         title("Настройки", "Версия " + appVersion());
+        content.addView(action("Масштаб интерфейса · " + uiScale() + "%", "theme", false,
+                () -> showDisplaySlider(true)), MATCH, dp(this, 46));
+        gap(content, 22);
         panelTitle("Подписка M3U", "link");
         LinearLayout playlist = panel();
         if (savedSource == null) {
@@ -1806,7 +1815,7 @@ public class MainActivity extends ScaledActivity {
         content.addView(autoplay, MATCH, WRAP);
         gap(content, 8);
         content.addView(action("Прозрачность поверх видео · " + store.playbackTransparency() + "%", "theme", false,
-                this::showPlaybackTransparency), MATCH, dp(this, 46));
+                () -> showDisplaySlider(false)), MATCH, dp(this, 46));
         gap(content, 22);
         panelTitle("Данные о фильмах и сериалах", "movie");
         content.addView(action(store.tmdbToken().isEmpty() ? "Подключить TMDB" : "Настроить TMDB", "link", false,
@@ -1845,23 +1854,25 @@ public class MainActivity extends ScaledActivity {
 
     private void showTmdbSettings() {
         if (tmdbImporting) return;
-        LinearLayout form = column(this);
+        AlertDialog.Builder builder = dialogBuilder();
+        Context ui = builder.getContext();
+        LinearLayout form = column(ui);
         padding(form, 20, 12, 20, 8);
-        form.addView(text(this, "Вставьте API Read Access Token из настроек TMDB или выберите TXT-файл с токеном.",
+        form.addView(text(ui, "Вставьте API Read Access Token из настроек TMDB или выберите TXT-файл с токеном.",
                 14, SECONDARY, 400), MATCH, WRAP);
         gap(form, 8);
-        EditText token = field("API Read Access Token");
+        EditText token = field(ui, "API Read Access Token");
         token.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
         token.setImeOptions(EditorInfo.IME_ACTION_DONE | EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING);
-        form.addView(token, MATCH, dp(this, 48));
-        AlertDialog.Builder builder = new AlertDialog.Builder(this).setTitle("Источник TMDB").setView(form)
+        form.addView(token, MATCH, dp(ui, 48));
+        builder.setTitle("Источник TMDB").setView(scrollForm(form))
                 .setNegativeButton("Отмена", null).setPositiveButton("Сохранить", null);
         if (!store.tmdbToken().isEmpty()) builder.setNeutralButton("Отключить", (dialog, button) -> saveTmdbToken(""));
         AlertDialog settings = builder.create();
         gap(form, 8);
-        form.addView(action("Загрузить из TXT", "file", false, () -> {
+        form.addView(action(ui, "Загрузить из TXT", "file", false, () -> {
             if (pickDocument(TMDB_FILE_PICKER, "text/plain")) settings.dismiss();
-        }), MATCH, dp(this, 46));
+        }), MATCH, dp(ui, 46));
         settings.setOnShowListener(dialog -> settings.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(view -> {
             String entered = TmdbToken.parse(token.getText().toString());
             if (entered.isEmpty()) {
@@ -1871,7 +1882,7 @@ public class MainActivity extends ScaledActivity {
             saveTmdbToken(entered);
             settings.dismiss();
         }));
-        settings.show();
+        showDialog(settings);
     }
 
     private void importTmdbToken(Uri uri) {
@@ -1909,13 +1920,17 @@ public class MainActivity extends ScaledActivity {
         render(true);
     }
 
-    private void showPlaybackTransparency() {
-        SeekBar slider = new SeekBar(this);
-        slider.setMax(70);
-        slider.setProgress(store.playbackTransparency());
+    private void showDisplaySlider(boolean scale) {
+        AlertDialog.Builder builder = dialogBuilder();
+        Context ui = builder.getContext();
+        String title = scale ? "Масштаб интерфейса" : "Прозрачность поверх видео";
+        SeekBar slider = new SeekBar(ui);
+        slider.setMax(scale ? 200 : 70);
+        slider.setMin(scale ? 100 : 0);
+        slider.setProgress(scale ? uiScale() : store.playbackTransparency());
         slider.setKeyProgressIncrement(5);
-        slider.setContentDescription("Прозрачность интерфейса поверх видео");
-        TextView value = text(this, getString(R.string.percent_value, slider.getProgress()), 16, WHITE, 500);
+        slider.setContentDescription(title);
+        TextView value = text(ui, getString(R.string.percent_value, slider.getProgress()), 16, WHITE, 500);
         slider.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
             @Override public void onProgressChanged(SeekBar bar, int progress, boolean fromUser) {
                 value.setText(getString(R.string.percent_value, progress));
@@ -1923,19 +1938,23 @@ public class MainActivity extends ScaledActivity {
             @Override public void onStartTrackingTouch(SeekBar bar) { }
             @Override public void onStopTrackingTouch(SeekBar bar) { }
         });
-        LinearLayout body = column(this);
+        LinearLayout body = column(ui);
         padding(body, 20, 12, 20, 6);
         body.addView(value, MATCH, WRAP);
-        body.addView(slider, MATCH, dp(this, 48));
-        AlertDialog dialog = new AlertDialog.Builder(this).setTitle("Прозрачность поверх видео").setView(body)
+        body.addView(slider, MATCH, dp(ui, 48));
+        AlertDialog dialog = builder.setTitle(title).setView(scrollForm(body))
                 .setPositiveButton("Сохранить", (window, button) -> {
+                    if (scale) {
+                        setUiScale(slider.getProgress());
+                        return;
+                    }
                     store.setPlaybackTransparency(slider.getProgress());
                     renderNav();
                     render(true);
                     if (playbackMenu()) guideCards.notifyDataSetChanged();
                 }).setNegativeButton("Отмена", null).create();
         dialog.setOnShowListener(window -> slider.requestFocus());
-        dialog.show();
+        showDialog(dialog);
     }
 
     private boolean canWriteDownloads() {
@@ -1973,14 +1992,14 @@ public class MainActivity extends ScaledActivity {
         Store.GuideRefresh[] options = Store.GuideRefresh.values();
         String[] labels = new String[options.length];
         for (int i = 0; i < options.length; i++) labels[i] = options[i].label;
-        new AlertDialog.Builder(this).setTitle("Частота обновления телегида")
+        showDialog(dialogBuilder().setTitle("Частота обновления телегида")
                 .setSingleChoiceItems(labels, guideRefresh.ordinal(), (dialog, selected) -> {
                     guideRefresh = options[selected];
                     store.setGuideRefresh(guideRefresh);
                     dialog.dismiss();
                     if (guideRefreshDue()) startGuide(true);
                     else render(true);
-                }).setNegativeButton("Закрыть", null).show();
+                }).setNegativeButton("Закрыть", null).create());
     }
 
     private void panelTitle(String name, String kind) {
@@ -2010,21 +2029,23 @@ public class MainActivity extends ScaledActivity {
     }
 
     private void showLinkDialog(boolean guideLink) {
-        LinearLayout form = column(this);
+        AlertDialog.Builder builder = dialogBuilder();
+        Context ui = builder.getContext();
+        LinearLayout form = column(ui);
         padding(form, 22, 14, 22, 8);
-        TextView help = text(this, guideLink ? "Вставьте адрес файла XMLTV или XMLTV.GZ." : "Вставьте ссылку на ваш плейлист M3U или M3U8.", 14, SECONDARY, 400);
+        TextView help = text(ui, guideLink ? "Вставьте адрес файла XMLTV или XMLTV.GZ." : "Вставьте ссылку на ваш плейлист M3U или M3U8.", 14, SECONDARY, 400);
         form.addView(help, MATCH, WRAP);
         gap(form, 13);
-        EditText url = field("https://");
+        EditText url = field(ui, "https://");
         url.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
         url.setImeOptions(EditorInfo.IME_ACTION_DONE | EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING);
         String previous = guideLink ? store.manualGuide() : savedSource == null ? "" : savedSource.address;
         url.setText(previous);
         url.setSelectAllOnFocus(true);
-        form.addView(url, MATCH, dp(this, 51));
-        AlertDialog.Builder builder = new AlertDialog.Builder(this)
+        form.addView(url, MATCH, dp(ui, 51));
+        builder
                 .setTitle(guideLink ? "Источник телепрограммы" : "Подписка M3U")
-                .setView(form).setNegativeButton("Отмена", null)
+                .setView(scrollForm(form)).setNegativeButton("Отмена", null)
                 .setPositiveButton(guideLink ? "Сохранить" : "Подключить", null);
         if (!guideLink) builder.setNeutralButton("Файл", (dialog, button) -> chooseFile());
         if (guideLink && !previous.isEmpty()) builder.setNeutralButton("Удалить", (dialog, button) -> updateManualGuide(""));
@@ -2050,7 +2071,7 @@ public class MainActivity extends ScaledActivity {
                 return false;
             });
         });
-        dialog.show();
+        showDialog(dialog);
     }
 
     private void updateManualGuide(String address) {
@@ -2099,9 +2120,9 @@ public class MainActivity extends ScaledActivity {
     }
 
     private void confirmRemoval() {
-        new AlertDialog.Builder(this).setTitle("Удалить плейлист?")
+        showDialog(dialogBuilder().setTitle("Удалить плейлист?")
                 .setMessage("Список каналов, фильмов и сериалов будет удалён с этого устройства.")
-                .setNegativeButton("Отмена", null).setPositiveButton("Удалить", (dialog, button) -> removePlaylist()).show();
+                .setNegativeButton("Отмена", null).setPositiveButton("Удалить", (dialog, button) -> removePlaylist()).create());
     }
 
     private void removePlaylist() {
@@ -2156,8 +2177,8 @@ public class MainActivity extends ScaledActivity {
             Playlist.Entry entry = show.entries.get(i);
             episodes[i] = entry.episodeLabel.isEmpty() ? entry.title : entry.episodeLabel;
         }
-        new AlertDialog.Builder(this).setTitle(show.title).setItems(episodes, (dialog, position) -> play(show.entries.get(position)))
-                .setNegativeButton("Закрыть", null).show();
+        showDialog(dialogBuilder().setTitle(show.title).setItems(episodes, (dialog, position) -> play(show.entries.get(position)))
+                .setNegativeButton("Закрыть", null).create());
     }
 
     private void playLastChannelOnStartup(Store.Catalog loaded) {
@@ -2217,15 +2238,19 @@ public class MainActivity extends ScaledActivity {
     }
 
     private View action(String label, String icon, boolean accent, Runnable listener) {
-        LinearLayout button = row(this);
+        return action(this, label, icon, accent, listener);
+    }
+
+    private View action(Context ui, String label, String icon, boolean accent, Runnable listener) {
+        LinearLayout button = row(ui);
         button.setGravity(Gravity.CENTER);
         int foreground = accent ? DARK_MINT : WHITE;
         click(button, accent ? MINT : 0xff1d2c3a, 12, accent ? 0 : BORDER, listener);
         button.setTag("action-" + label);
         padding(button, 12, 4, 12, 4);
-        button.addView(new Ui.Icon(this, icon, foreground, 17), dp(this, 20), dp(this, 20));
+        button.addView(new Ui.Icon(ui, icon, foreground, 17), dp(ui, 20), dp(ui, 20));
         gap(button, 7);
-        button.addView(text(this, label, 14, foreground, 700), WRAP, WRAP);
+        button.addView(text(ui, label, 14, foreground, 700), WRAP, WRAP);
         return button;
     }
 
@@ -2238,20 +2263,20 @@ public class MainActivity extends ScaledActivity {
         return button;
     }
 
-    private EditText field(String hint) {
-        EditText input = new EditText(this);
+    private EditText field(Context ui, String hint) {
+        EditText input = new EditText(ui);
         input.setSingleLine();
-        input.setTextColor(color(this, WHITE));
-        input.setHintTextColor(color(this, MUTED));
+        input.setTextColor(color(ui, WHITE));
+        input.setHintTextColor(color(ui, MUTED));
         input.setTextSize(15);
         input.setHint(hint);
-        input.setBackground(background(this, PANEL, 12, BORDER));
+        input.setBackground(background(ui, PANEL, 12, BORDER));
         padding(input, 12, 4, 12, 4);
         return input;
     }
 
-    private ImageView picture(String url, ImageView.ScaleType scale) {
-        ImageView picture = new ImageView(this);
+    private ImageView picture(Context ui, String url, ImageView.ScaleType scale) {
+        ImageView picture = new ImageView(ui);
         picture.setScaleType(scale);
         picture.setVisibility(View.INVISIBLE);
         picture.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
