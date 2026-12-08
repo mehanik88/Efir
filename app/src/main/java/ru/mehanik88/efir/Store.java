@@ -270,8 +270,17 @@ final class Store {
         try (Network.Response response = Network.open(address, PLAYLIST_LIMIT, 12_000, "*/*")) {
             String host = Uri.parse(address).getHost();
             String id = previous != null && previous.address.equals(address) ? previous.id : UUID.randomUUID().toString();
-            return savePlaylist(id, address, response.url, host == null ? "Подписка M3U" : host, response.input, previous);
+            PublicPlaylists.Source preset = PublicPlaylists.find(address);
+            String name = preset != null ? preset.name : host == null ? "Подписка M3U" : host;
+            return savePlaylist(id, address, response.url, name, response.input, previous);
         }
+    }
+
+    Catalog connectPublicPlaylist(PublicPlaylists.Checked checked, Source previous) throws IOException {
+        String url = checked.source.url;
+        String id = previous != null && previous.address.equals(url) ? previous.id : UUID.randomUUID().toString();
+        return savePlaylist(id, url, checked.base, checked.source.name,
+                new java.io.ByteArrayInputStream(checked.original), previous);
     }
 
     Catalog importFile(Uri uri, String name, Source previous) throws IOException {

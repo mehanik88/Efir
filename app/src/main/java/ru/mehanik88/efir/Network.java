@@ -44,11 +44,13 @@ final class Network {
         private final HttpURLConnection connection;
         final InputStream input;
         final String url;
+        final String contentType;
 
         Response(HttpURLConnection connection, InputStream input) {
             this.connection = connection;
             this.input = input;
             this.url = connection.getURL().toExternalForm();
+            this.contentType = connection.getContentType();
         }
 
         @Override public void close() throws IOException {
@@ -65,6 +67,15 @@ final class Network {
     }
 
     static Response open(String address, long limit, int timeout, String accept, String agent, String bearer) throws IOException {
+        return open(address, limit, timeout, accept, agent, bearer, "");
+    }
+
+    static Response openMediaProbe(String address, long limit, int timeout, String agent, String referer) throws IOException {
+        return open(address, limit, timeout, "*/*", agent.isEmpty() ? AGENT : agent, "", referer);
+    }
+
+    private static Response open(String address, long limit, int timeout, String accept, String agent, String bearer,
+                                 String referer) throws IOException {
         for (int redirects = 0; redirects < 6; redirects++) {
             URL url = new URL(address);
             if (!bearer.isEmpty() && (!"https".equals(url.getProtocol())
@@ -78,6 +89,7 @@ final class Network {
             connection.setRequestProperty("User-Agent", agent);
             connection.setRequestProperty("Accept", accept);
             if (!bearer.isEmpty()) connection.setRequestProperty("Authorization", "Bearer " + bearer);
+            if (!referer.isEmpty()) connection.setRequestProperty("Referer", referer);
             boolean success = false;
             try {
                 int status = connection.getResponseCode();

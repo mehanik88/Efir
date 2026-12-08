@@ -98,6 +98,7 @@ public class MainActivity extends ScaledActivity {
     private boolean tmdbImporting;
     private static final int EXPORT_CONFIGURATION = 43, IMPORT_CONFIGURATION = 44;
     private boolean configurationWorking;
+    private boolean checkingPublicPlaylist;
     private final int liveTabId = View.generateViewId();
     private long lastRemoteInput;
     private Airing.Entry openBroadcast;
@@ -1859,6 +1860,12 @@ public class MainActivity extends ScaledActivity {
             playlist.addView(action(savedSource == null ? "Добавить ссылку" : "Изменить подписку", "link", true, this::showPlaylistDialog), MATCH, dp(this, 47));
             gap(playlist, 8);
             playlist.addView(action("Импортировать файл", "file", false, this::chooseFile), MATCH, dp(this, 45));
+            gap(playlist, 8);
+            if (checkingPublicPlaylist) {
+                playlist.addView(text(this, "Проверяем открытый плейлист и несколько каналов…", 14, MINT, 500), MATCH, WRAP);
+            } else {
+                playlist.addView(action("Открытые плейлисты", "live", false, this::showPublicPlaylists), MATCH, dp(this, 45));
+            }
             if (savedSource != null && savedSource.isRemote()) {
                 gap(playlist, 8);
                 playlist.addView(action("Обновить плейлист", "refresh", false, () -> fetchPlaylist(savedSource.address, true)), MATCH, dp(this, 45));
@@ -2127,6 +2134,65 @@ public class MainActivity extends ScaledActivity {
         applyPanelOpacity(panel);
         padding(panel, 15, 15, 15, 15);
         return panel;
+    }
+
+    private void showPublicPlaylists() {
+        if (catalogWorking || checkingPublicPlaylist) return;
+        PublicPlaylists.Source[] sources = PublicPlaylists.SOURCES;
+        String[] choices = new String[sources.length];
+        for (int i = 0; i < sources.length; i++) choices[i] = sources[i].name;
+        showDialog(dialogBuilder().setTitle("Открытые плейлисты")
+                .setItems(choices, (dialog, index) -> checkPublicPlaylist(sources[index]))
+                .setNegativeButton("Закрыть", null).create());
+    }
+
+    private void checkPublicPlaylist(PublicPlaylists.Source source) {
+        if (catalogWorking || checkingPublicPlaylist) return;
+        checkingPublicPlaylist = true;
+        sourceError = "";
+        render(true);
+        catalogWorker.execute(() -> {
+            try {
+                PublicPlaylists.Checked checked = PublicPlaylists.check(source);
+                handler.post(() -> showPublicPlaylistResult(checked));
+            } catch (IOException | SecurityException error) {
+                handler.post(() -> {
+                    if (isDestroyed() || isFinishing()) return;
+                    checkingPublicPlaylist = false;
+                    sourceError = "Не удалось проверить «" + source.name + "». " + describe(error);
+                    if (tab == SOURCES) render(true);
+                    else Toast.makeText(this, sourceError, Toast.LENGTH_LONG).show();
+                });
+            }
+        });
+    }
+
+    private void showPublicPlaylistResult(PublicPlaylists.Checked checked) {
+        if (isDestroyed() || isFinishing()) return;
+        checkingPublicPlaylist = false;
+        if (tab == SOURCES) render(true);
+        String available = checked.tested == 0 ? "Нет подходящих потоков для быстрой проверки."
+                : "Получены медиаданные от " + checked.available + " из " + checked.tested + " проверенных каналов.";
+        String replacement = store.source() == null ? "" : "\n\nПодключение заменит текущий плейлист.";
+        showDialog(dialogBuilder().setTitle(checked.source.name)
+                .setMessage("Найдено каналов: " + checked.channels + ".\n" + available
+                        + "\n\nЭто выборочная проверка. Доступность зависит от сети и региона." + replacement)
+                .setNegativeButton("Отмена", null)
+                .setPositiveButton(checked.available == 0 ? "Подключить всё равно" : "Подключить",
+                        (dialog, button) -> connectPublicPlaylist(checked)).create());
+    }
+
+    private void connectPublicPlaylist(PublicPlaylists.Checked checked) {
+        if (catalogWorking || configurationWorking) {
+            Toast.makeText(this, "Дождитесь завершения текущей операции.", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        Store.Source previous = store.source();
+        selectTab(SOURCES);
+        catalogWorking = true;
+        sourceError = "";
+        render(true);
+        runCatalog(() -> store.connectPublicPlaylist(checked, previous), false, false);
     }
 
     private void showPlaylistDialog() {
