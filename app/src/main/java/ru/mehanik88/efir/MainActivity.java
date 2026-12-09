@@ -754,7 +754,7 @@ public class MainActivity extends ScaledActivity {
         if (playbackMenu()) liveBrowser.setPanelTransparency(store.playbackTransparency());
         boolean browser = showLivePanes && tab == LIVE && catalog != null && !catalog.playlist.channels.isEmpty();
         boolean cards = !browser && catalog != null && showingGuide();
-        guideList.setVerticalScrollBarEnabled(tab != LIVE);
+        guideList.setVerticalScrollBarEnabled(tab != LIVE || !landscape);
         liveBrowser.view().setVisibility(browser ? View.VISIBLE : View.GONE);
         guideList.setVisibility(cards ? View.VISIBLE : View.GONE);
         scroll.setVisibility(browser || cards ? View.GONE : View.VISIBLE);
@@ -783,7 +783,7 @@ public class MainActivity extends ScaledActivity {
         if (cards) {
             if (tab == LIVE) {
                 int previousHeader = liveCards.headerPosition();
-                liveCards.replace(guideItems);
+                liveCards.replace(guideItems, landscape);
                 if (!preservePosition || changedAdapter || previousHeader != liveCards.headerPosition()) {
                     guideLayout.scrollToPositionWithOffset(liveCards.headerPosition(), 0);
                 }
@@ -1092,15 +1092,18 @@ public class MainActivity extends ScaledActivity {
     private final class LiveCards extends RecyclerView.Adapter<RecyclerView.ViewHolder> {
         private List<GuideItem> items = java.util.Collections.emptyList();
 
+        private boolean circular;
+
         LiveCards() { setHasStableIds(true); }
 
-        void replace(List<GuideItem> next) {
+        void replace(List<GuideItem> next, boolean circular) {
             items = next;
+            this.circular = circular && next.size() > 2;
             notifyDataSetChanged();
         }
 
-        @Override public int getItemCount() { return items.size() > 2 ? Integer.MAX_VALUE : items.size(); }
-        int headerPosition() { return items.size() > 2 ? 1_000_002 : 0; }
+        @Override public int getItemCount() { return circular ? Integer.MAX_VALUE : items.size(); }
+        int headerPosition() { return circular ? 1_000_002 : 0; }
 
         @Override public long getItemId(int position) {
             return position == headerPosition() ? Long.MIN_VALUE : position;
@@ -1642,7 +1645,7 @@ public class MainActivity extends ScaledActivity {
             if (preferred.equals(LiveBrowser.channelKey(channels.get(i)))) { selection = i; break; }
         }
         liveBrowser.show(liveGroups, groupIndex, channels, selection, guide, now, guideLoading(), guideCheckedAt > 0, guideWorking,
-                !remoteLayout && !playbackMenu());
+                !remoteLayout && !playbackMenu(), landscape);
     }
 
     private void showLiveGroups(int selected) {
@@ -1928,8 +1931,6 @@ public class MainActivity extends ScaledActivity {
             gap(epg, 8);
         }
         epg.addView(action(custom.isEmpty() ? "Добавить ссылку XMLTV" : "Изменить ссылку XMLTV", "link", false, this::showGuideDialog), MATCH, dp(this, 46));
-        gap(epg, 8);
-        epg.addView(action("Выбрать открытый телегид", "guide", false, this::showPublicGuides), MATCH, dp(this, 46));
         if (catalog != null && !catalog.playlist.channels.isEmpty()) {
             gap(epg, 8);
             if (guideCheckedAt > 0) {
@@ -2269,14 +2270,6 @@ public class MainActivity extends ScaledActivity {
             });
         });
         showDialog(dialog);
-    }
-
-    private void showPublicGuides() {
-        String[] names = {"Gabbarit", "EPG.ONE · epg2", "IPTVX.ONE"};
-        String[] urls = {Store.GABBARIT, Store.EPG_ONE, Store.IPTVX};
-        showDialog(dialogBuilder().setTitle("Открытые источники телегида")
-                .setItems(names, (dialog, choice) -> updateManualGuide(urls[choice]))
-                .setNegativeButton("Отмена", null).create());
     }
 
     private void updateManualGuide(String address) {

@@ -208,15 +208,18 @@ final class Guide {
         return true;
     }
 
-    boolean lacksDetails(List<Playlist.Entry> channels, long now, boolean poster) {
+    long publicQuality(List<Playlist.Entry> channels, long now) {
+        long score = 0;
         for (Playlist.Entry channel : channels) {
             for (Programme programme : schedule(channel)) {
-                if (programme.start > now + 8 * HOUR) break;
-                if (programme.end <= now || !(poster ? programme.info.poster : programme.info.description).isEmpty()) continue;
-                if (Airing.describe(channel, programme).kind != Airing.Kind.OTHER) return true;
+                if (programme.start > now + 4 * HOUR) break;
+                if (programme.end <= now) continue;
+                if (programme.isOn(now)) score += 12;
+                if (!programme.info.description.isEmpty()) score += 2;
+                if (!programme.info.poster.isEmpty()) score += 4;
             }
         }
-        return false;
+        return score;
     }
 
     void fillGaps(Guide fallback, long now) {

@@ -31,9 +31,14 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.Callable;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorCompletionService;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.zip.ZipEntry;
@@ -45,18 +50,21 @@ final class Store {
     private static final long GUIDE_LIMIT = 256L * 1024 * 1024;
     private static final long EPG_ONE_LIMIT = 512L * 1024 * 1024;
     private static final long EPG_ONE_CACHE_AGE = 12 * 3_600_000L;
-    static final String GABBARIT = "https://gabbarit.page.link/epg";
-    static final String EPG_ONE = "https://cdn.epg.one/epg2.xml.gz";
-    static final String IPTVX = "https://iptvx.one/EPG";
+    private static final String GABBARIT = "https://gabbarit.page.link/epg";
+    private static final String EPG_ONE = "https://cdn.epg.one/epg2.xml.gz";
+    private static final String IPTVX = "https://iptvx.one/EPG";
     private static final String EPG_ONE_MIRROR = "https://cdn.epg.one/edem.xml.gz";
     private static final String IPTVX_MIRROR = "https://iptvx.one/epg/epg.xml.gz";
     private static final String EPG_PW = "https://epg.pw/xmltv/epg_";
+    private static final long GUIDE_HEDGE_NS = TimeUnit.SECONDS.toNanos(12);
+    private static final long GUIDE_SELECTION_NS = TimeUnit.MINUTES.toNanos(3);
     private static final String EPG_SHARE = "https://epgshare01.online/epgshare01/epg_ripper_";
     private static final Object CATALOG_LOCK = new Object();
     private static final Object GUIDE_LOCK = new Object();
     private static volatile Catalog currentCatalog;
     private static volatile SavedGuide currentGuide;
     private static final ExecutorService GUIDE_WORKER = Executors.newSingleThreadExecutor();
+    private static final ExecutorService PUBLIC_GUIDE_WORKERS = Executors.newFixedThreadPool(5);
     private static final List<Runnable> GUIDE_LISTENERS = new CopyOnWriteArrayList<>();
     private static final Handler GUIDE_EVENTS = new Handler(Looper.getMainLooper());
     private static volatile GuideRequest guideRequest;
@@ -650,67 +658,126 @@ final class Store {
         Playlist playlist = catalog.playlist;
         List<Playlist.Entry> channels = playlist.channels;
         Guide guide = new Guide();
-        Consumer<Guide> merge = new Consumer<Guide>() {
+        Consumer<Guide> previewOnce = new Consumer<Guide>() {
             private boolean published;
 
-            @Override public void accept(Guide result) {
-                if (result == null || cancelled.getAsBoolean()) return;
-                guide.fillGaps(result, now);
-                if (!published && !guide.schedules.isEmpty()) {
+            @Override public synchronized void accept(Guide result) {
+                if (result != null && !published && !result.schedules.isEmpty() && !cancelled.getAsBoolean()) {
                     published = true;
-                    firstSchedule.accept(guide);
+                    firstSchedule.accept(result);
                 }
             }
+        };
+        Consumer<Guide> merge = result -> {
+            if (result == null || cancelled.getAsBoolean()) return;
+            guide.fillGaps(result, now);
+            previewOnce.accept(guide);
         };
         Set<String> providers = new LinkedHashSet<>();
         if (!manual.isEmpty()) providers.add(manual);
         providers.addAll(playlist.guides);
-        boolean hasIptvx = false, hasEpgOne = false;
-        for (String address : providers) {
-            if (cancelled.getAsBoolean()) return guide;
-            boolean shared = address.equals(GABBARIT) || address.equals(EPG_ONE) || address.equals(IPTVX);
-            Guide loaded = downloadGuide(address, channels, now, !shared, cancelled);
-            if (loaded == null) continue;
-            merge.accept(loaded);
-            if (loaded.schedules.isEmpty()) continue;
-            if (hasHost(address, "iptvx.one")) hasIptvx = true;
-            Uri uri = Uri.parse(address);
-            String path = uri.getPath();
-            if (isEpgOne(address) && path != null && (path.endsWith("/edem.xml.gz") || path.endsWith("/epg.xml.gz")
-                    || path.endsWith("/epg2.xml.gz") || path.endsWith("/pp.xml.gz"))) hasEpgOne = true;
-        }
-        if (!publicSources) return guide;
-        for (String country : playlist.guideRegions()) {
-            if (cancelled.getAsBoolean()) break;
-            boolean covered = guide.covers(channels, now);
-            if (country.equals("RU")) {
-                if (!hasIptvx && (!covered || guide.lacksDetails(channels, now, false))) {
-                    Guide iptvx = providers.contains(IPTVX) ? null : downloadGuide(IPTVX, channels, now, false, cancelled);
-                    if (iptvx == null && !providers.contains(IPTVX_MIRROR)) {
-                        iptvx = downloadGuide(IPTVX_MIRROR, channels, now, false, cancelled);
-                    }
-                    merge.accept(iptvx);
-                }
-                if (!hasEpgOne && !cancelled.getAsBoolean()
-                        && (!guide.covers(channels, now) || guide.lacksDetails(channels, now, true))) {
-                    boolean trustNumericIds = playlist.guides.stream().anyMatch(Store::isEpgOne)
-                            || hasHost(catalog.source.address, "ilook.tv");
-                    merge.accept(epgOneSupplement(catalog, now, trustNumericIds, providers.contains(EPG_ONE), cancelled));
-                }
-                if (!providers.contains(GABBARIT) && !cancelled.getAsBoolean() && (!guide.covers(channels, now)
-                        || guide.lacksDetails(channels, now, false) || guide.lacksDetails(channels, now, true))) {
-                    merge.accept(downloadGuide(GABBARIT, channels, now, false, cancelled));
-                }
-            } else if (!covered && hasEpgShare(country)) {
-                String region = country.equals("GB") ? "UK1" : country.equals("US") ? "US2" : country + "1";
-                merge.accept(downloadGuide(EPG_SHARE + region + ".xml.gz", channels, now, false, cancelled));
+        Set<String> regions = playlist.guideRegions();
+        Future<List<Guide>> russianGuides = publicSources && regions.contains("RU")
+                ? PUBLIC_GUIDE_WORKERS.submit(() -> compareRussianGuides(catalog, providers, now, cancelled, previewOnce))
+                : null;
+        try {
+            for (String address : providers) {
+                if (cancelled.getAsBoolean()) return guide;
+                boolean shared = address.equals(GABBARIT) || address.equals(EPG_ONE) || address.equals(IPTVX);
+                merge.accept(downloadGuide(address, channels, now, !shared, cancelled));
             }
-            String fallback = EPG_PW + country + ".xml.gz";
-            if (!cancelled.getAsBoolean() && !guide.covers(channels, now) && hasEpgPw(country) && !providers.contains(fallback)) {
-                merge.accept(downloadGuide(fallback, channels, now, false, cancelled));
+            if (!publicSources) return guide;
+            for (String country : regions) {
+                if (cancelled.getAsBoolean()) break;
+                if (country.equals("RU")) {
+                    for (Guide candidate : russianGuides.get()) merge.accept(candidate);
+                    continue;
+                }
+                if (!guide.covers(channels, now) && hasEpgShare(country)) {
+                    String region = country.equals("GB") ? "UK1" : country.equals("US") ? "US2" : country + "1";
+                    merge.accept(downloadGuide(EPG_SHARE + region + ".xml.gz", channels, now, false, cancelled));
+                }
+                String fallback = EPG_PW + country + ".xml.gz";
+                if (!cancelled.getAsBoolean() && !guide.covers(channels, now) && hasEpgPw(country) && !providers.contains(fallback)) {
+                    merge.accept(downloadGuide(fallback, channels, now, false, cancelled));
+                }
             }
+        } catch (InterruptedException stopped) {
+            Thread.currentThread().interrupt();
+        } catch (ExecutionException failed) {
+            Diagnostics.log(context, "public_guide_error", "error=" + failed.getCause().getClass().getSimpleName());
+        } finally {
+            if (russianGuides != null && !russianGuides.isDone()) russianGuides.cancel(true);
         }
         return guide;
+    }
+
+    private List<Guide> compareRussianGuides(Catalog catalog, Set<String> providers, long now,
+                                             BooleanSupplier cancelled, Consumer<Guide> previewOnce) {
+        long start = System.nanoTime();
+        long deadline = start + GUIDE_SELECTION_NS;
+        String fallback = EPG_PW + "RU.xml.gz";
+        List<Playlist.Entry> channels = catalog.playlist.channels;
+        BooleanSupplier stopProbe = () -> cancelled.getAsBoolean() || Thread.currentThread().isInterrupted()
+                || System.nanoTime() >= deadline;
+        ExecutorCompletionService<Guide> results = new ExecutorCompletionService<>(PUBLIC_GUIDE_WORKERS);
+        List<Future<Guide>> pending = new ArrayList<>();
+        List<Map.Entry<Guide, Long>> ranked = new ArrayList<>();
+        List<Callable<Guide>> candidates = new ArrayList<>();
+        if (!providers.contains(IPTVX_MIRROR)) {
+            candidates.add(() -> {
+                Guide iptvx = providers.contains(IPTVX) ? null : downloadGuide(IPTVX, channels, now, false, stopProbe);
+                return iptvx != null ? iptvx : downloadGuide(IPTVX_MIRROR, channels, now, false, stopProbe);
+            });
+        }
+        if (!providers.contains(EPG_ONE_MIRROR)) {
+            boolean trustNumeric = catalog.playlist.guides.stream().anyMatch(Store::isEpgOne)
+                    || hasHost(catalog.source.address, "ilook.tv");
+            candidates.add(() -> epgOneSupplement(catalog, now, trustNumeric, providers.contains(EPG_ONE), stopProbe));
+        }
+        if (!providers.contains(GABBARIT)) {
+            candidates.add(() -> downloadGuide(GABBARIT, channels, now, false, stopProbe));
+        }
+        for (Callable<Guide> candidate : candidates) pending.add(results.submit(candidate));
+
+        boolean fallbackStarted = providers.contains(fallback);
+        boolean hasSchedule = false;
+        boolean covered = false;
+        int remaining = pending.size();
+        try {
+            while (!stopProbe.getAsBoolean()) {
+                boolean fallbackDue = !hasSchedule && System.nanoTime() - start >= GUIDE_HEDGE_NS;
+                if (!fallbackStarted && (fallbackDue || remaining == 0 && !covered)) {
+                    fallbackStarted = true;
+                    pending.add(results.submit(() -> downloadGuide(fallback, channels, now, false, stopProbe)));
+                    remaining++;
+                }
+                if (remaining == 0) break;
+                Future<Guide> completed = results.poll(250, TimeUnit.MILLISECONDS);
+                if (completed == null) continue;
+                remaining--;
+                Guide candidate;
+                try {
+                    candidate = completed.get();
+                } catch (ExecutionException failure) {
+                    Diagnostics.log(context, "public_guide_error", "error=" + failure.getCause().getClass().getSimpleName());
+                    continue;
+                }
+                if (candidate == null) continue;
+                hasSchedule |= !candidate.schedules.isEmpty();
+                previewOnce.accept(candidate);
+                covered |= candidate.covers(channels, now);
+                ranked.add(new java.util.AbstractMap.SimpleImmutableEntry<>(candidate, candidate.publicQuality(channels, now)));
+            }
+        } catch (InterruptedException stopped) {
+            Thread.currentThread().interrupt();
+        } finally {
+            for (Future<Guide> task : pending) if (!task.isDone()) task.cancel(true);
+        }
+        ranked.sort((first, second) -> Long.compare(second.getValue(), first.getValue()));
+        List<Guide> guides = new ArrayList<>(ranked.size());
+        for (Map.Entry<Guide, Long> entry : ranked) guides.add(entry.getKey());
+        return guides;
     }
 
     private Guide epgOneSupplement(Catalog catalog, long now, boolean trustNumericIds,

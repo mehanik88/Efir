@@ -198,7 +198,7 @@ final class LiveBrowser {
     }
 
     void show(List<Group> groups, int groupIndex, List<Playlist.Entry> channels, int channelIndex, Guide guide,
-              long now, boolean loading, boolean checked, boolean updating, boolean showPlayButton) {
+              long now, boolean loading, boolean checked, boolean updating, boolean showPlayButton, boolean circular) {
         boolean refreshRows = this.guide != guide || this.now / 30_000L != now / 30_000L;
         this.guide = guide;
         this.now = now;
@@ -209,11 +209,16 @@ final class LiveBrowser {
         boolean changed = next != selected;
         selected = next;
         groupRows.set(groups, groupIndex, false);
+        boolean modeChanged = channelRows.circular != circular;
+        channelRows.circular = circular;
+        channelRows.list.setVerticalScrollBarEnabled(!circular);
         boolean sameChannels = channelRows.items.equals(channels);
         int position = channelRows.selected;
-        if (!sameChannels || position < 0 || channelRows.index(position) != channelIndex) position = channelRows.startPosition(channelIndex, channels.size());
-        channelRows.set(channels, position, refreshRows);
-        if (position >= 0 && (!sameChannels || changed)) channelRows.list.setSelection(position);
+        if (modeChanged || !sameChannels || position < 0 || channelRows.index(position) != channelIndex) {
+            position = channelRows.startPosition(channelIndex, channels.size());
+        }
+        channelRows.set(channels, position, refreshRows || modeChanged);
+        if (position >= 0 && (modeChanged || !sameChannels || changed)) channelRows.list.setSelection(position);
         updateSchedule(changed, refreshRows);
         if (refresh != null) {
             refresh.setEnabled(!updating);
@@ -270,7 +275,6 @@ final class LiveBrowser {
         list.setItemsCanFocus(false);
         android.graphics.drawable.Drawable focus = background(context, android.graphics.Color.TRANSPARENT, 9, MINT);
         android.graphics.drawable.Drawable clear = new android.graphics.drawable.ColorDrawable(android.graphics.Color.TRANSPARENT);
-        if (adapter.station != null) list.setVerticalScrollBarEnabled(false);
         list.setDefaultFocusHighlightEnabled(false);
         list.setSelector(clear);
         list.setOnFocusChangeListener((view, focused) -> list.setSelector(focused && !list.isInTouchMode() ? focus : clear));
@@ -295,6 +299,7 @@ final class LiveBrowser {
         private final java.util.function.Function<T, Playlist.Entry> station;
         private List<T> items = Collections.emptyList();
         private int selected = -1;
+        private boolean circular;
         private ListView list;
 
         Rows(java.util.function.Function<T, String> title, java.util.function.Function<T, String> detail, boolean expanded) {
@@ -317,14 +322,14 @@ final class LiveBrowser {
         }
 
         int startPosition(int channel, int size) {
-            if (channel < 0 || size < 2) return channel;
+            if (!circular || channel < 0 || size < 2) return channel;
             return (1_000_000 / size) * size + channel;
         }
 
         int index(int position) { return items.isEmpty() ? -1 : position % items.size(); }
 
         @Override public int getCount() {
-            return station != null && items.size() > 1 ? Integer.MAX_VALUE : items.size();
+            return circular && items.size() > 1 ? Integer.MAX_VALUE : items.size();
         }
 
         @Override public T getItem(int position) { return items.get(index(position)); }
