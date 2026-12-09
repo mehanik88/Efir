@@ -249,12 +249,18 @@ public class MainActivity extends ScaledActivity {
         guideList.setItemAnimator(null);
         guideLayout = new GridLayoutManager(this, 1);
         guideLayout.setSpanSizeLookup(new GridLayoutManager.SpanSizeLookup() {
-            @Override public int getSpanSize(int position) { return position == 0 ? gridColumns : 1; }
+            private int header() {
+                return guideList.getAdapter() == liveCards && liveCards != null ? liveCards.headerPosition() : 0;
+            }
+
+            @Override public int getSpanSize(int position) { return position == header() ? gridColumns : 1; }
             @Override public int getSpanIndex(int position, int count) {
-                return position == 0 ? 0 : (position - 1) % count;
+                int header = header();
+                return position == header ? 0 : (position < header ? position : position - 1) % count;
             }
             @Override public int getSpanGroupIndex(int position, int count) {
-                return position == 0 ? 0 : 1 + (position - 1) / count;
+                int header = header();
+                return position <= header ? position / count : 1 + (position - 1) / count;
             }
         });
         guideList.setLayoutManager(guideLayout);
@@ -761,9 +767,11 @@ public class MainActivity extends ScaledActivity {
         View previous = content.findFocus();
         Object focusTag = previous != null && !previous.isInTouchMode() ? previous.getTag() : null;
         content.removeAllViews();
+        boolean changedAdapter = false;
         if (cards) {
             RecyclerView.Adapter<?> adapter = tab == LIVE ? liveCards : guideCards;
-            if (guideList.getAdapter() != adapter) guideList.setAdapter(adapter);
+            changedAdapter = guideList.getAdapter() != adapter;
+            if (changedAdapter) guideList.setAdapter(adapter);
             guideItems = new ArrayList<>();
             guideItems.add(GuideItem.HEADER);
         }
@@ -774,8 +782,11 @@ public class MainActivity extends ScaledActivity {
         }
         if (cards) {
             if (tab == LIVE) {
+                int previousHeader = liveCards.headerPosition();
                 liveCards.replace(guideItems);
-                if (!preservePosition) guideList.scrollToPosition(0);
+                if (!preservePosition || changedAdapter || previousHeader != liveCards.headerPosition()) {
+                    guideLayout.scrollToPositionWithOffset(liveCards.headerPosition(), 0);
+                }
             } else {
                 guideCards.submitList(guideItems, preservePosition ? null : () -> guideList.scrollToPosition(0));
             }
@@ -1089,16 +1100,24 @@ public class MainActivity extends ScaledActivity {
         }
 
         @Override public int getItemCount() { return items.size() > 2 ? Integer.MAX_VALUE : items.size(); }
-        @Override public long getItemId(int position) { return position; }
-        @Override public int getItemViewType(int position) { return position == 0 ? 0 : 1; }
+        int headerPosition() { return items.size() > 2 ? 1_000_002 : 0; }
+
+        @Override public long getItemId(int position) {
+            return position == headerPosition() ? Long.MIN_VALUE : position;
+        }
+        @Override public int getItemViewType(int position) { return position == headerPosition() ? 0 : 1; }
 
         @Override public RecyclerView.ViewHolder onCreateViewHolder(ViewGroup parent, int type) {
             return createLiveHolder(type);
         }
 
         @Override public void onBindViewHolder(RecyclerView.ViewHolder holder, int position) {
-            if (position == 0) bindGuideHeader(holder);
-            else ((ChannelCard) holder).bind(items.get(1 + (position - 1) % (items.size() - 1)));
+            int header = headerPosition();
+            if (position == header) bindGuideHeader(holder);
+            else {
+                int offset = position < header ? position - header : position - header - 1;
+                ((ChannelCard) holder).bind(items.get(1 + Math.floorMod(offset, items.size() - 1)));
+            }
         }
     }
 
@@ -1909,6 +1928,8 @@ public class MainActivity extends ScaledActivity {
             gap(epg, 8);
         }
         epg.addView(action(custom.isEmpty() ? "Добавить ссылку XMLTV" : "Изменить ссылку XMLTV", "link", false, this::showGuideDialog), MATCH, dp(this, 46));
+        gap(epg, 8);
+        epg.addView(action("Выбрать открытый телегид", "guide", false, this::showPublicGuides), MATCH, dp(this, 46));
         if (catalog != null && !catalog.playlist.channels.isEmpty()) {
             gap(epg, 8);
             if (guideCheckedAt > 0) {
@@ -2248,6 +2269,14 @@ public class MainActivity extends ScaledActivity {
             });
         });
         showDialog(dialog);
+    }
+
+    private void showPublicGuides() {
+        String[] names = {"Gabbarit", "EPG.ONE · epg2", "IPTVX.ONE"};
+        String[] urls = {Store.GABBARIT, Store.EPG_ONE, Store.IPTVX};
+        showDialog(dialogBuilder().setTitle("Открытые источники телегида")
+                .setItems(names, (dialog, choice) -> updateManualGuide(urls[choice]))
+                .setNegativeButton("Отмена", null).create());
     }
 
     private void updateManualGuide(String address) {

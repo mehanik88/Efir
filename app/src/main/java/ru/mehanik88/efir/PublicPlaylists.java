@@ -31,7 +31,12 @@ final class PublicPlaylists {
             new Source("Россия · IPTV-org", IPTV_ORG + "countries/ru.m3u"),
             new Source("Русскоязычные каналы · IPTV-org", IPTV_ORG + "languages/rus.m3u"),
             new Source("Мировые новости · IPTV-org", IPTV_ORG + "categories/news.m3u"),
-            new Source("Международное ТВ · Free-TV", "https://raw.githubusercontent.com/Free-TV/IPTV/master/playlist.m3u8")
+            new Source("Международное ТВ · Free-TV", "https://raw.githubusercontent.com/Free-TV/IPTV/master/playlist.m3u8"),
+            new Source("Российское ТВ · CATIOR", "https://raw.githubusercontent.com/CATIOR/IPTV-RU-merged/main/merged_jellyfin.m3u"),
+            new Source("Российское ТВ · AvedEd", "https://raw.githubusercontent.com/AvedEd/russia-iptv/main/output/russia-best.m3u"),
+            new Source("Русскоязычные каналы · IPTVru", "https://raw.githubusercontent.com/iptvru/iptv/main/ru(ver48.0).m3u"),
+            new Source("ВГТРК", "https://raw.githubusercontent.com/nodir789/IPTV-VGTRK/main/63.m3u"),
+            new Source("Plex US", "https://raw.githubusercontent.com/BuddyChewChew/app-m3u-generator/main/playlists/plex_us.m3u")
     };
 
     static final class Source {

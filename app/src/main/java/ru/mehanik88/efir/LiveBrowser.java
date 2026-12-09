@@ -211,7 +211,7 @@ final class LiveBrowser {
         groupRows.set(groups, groupIndex, false);
         boolean sameChannels = channelRows.items.equals(channels);
         int position = channelRows.selected;
-        if (!sameChannels || position < 0 || channelRows.index(position) != channelIndex) position = channelIndex;
+        if (!sameChannels || position < 0 || channelRows.index(position) != channelIndex) position = channelRows.startPosition(channelIndex, channels.size());
         channelRows.set(channels, position, refreshRows);
         if (position >= 0 && (!sameChannels || changed)) channelRows.list.setSelection(position);
         updateSchedule(changed, refreshRows);
@@ -226,9 +226,9 @@ final class LiveBrowser {
         if (selected != channel) {
             selected = channel;
             now = System.currentTimeMillis();
-            channelRows.highlight(position);
             updateSchedule(true, false);
         }
+        channelRows.selected = position;
         selectionChanged.accept(channel);
     }
 
@@ -271,8 +271,9 @@ final class LiveBrowser {
         android.graphics.drawable.Drawable focus = background(context, android.graphics.Color.TRANSPARENT, 9, MINT);
         android.graphics.drawable.Drawable clear = new android.graphics.drawable.ColorDrawable(android.graphics.Color.TRANSPARENT);
         if (adapter.station != null) list.setVerticalScrollBarEnabled(false);
+        list.setDefaultFocusHighlightEnabled(false);
         list.setSelector(clear);
-        list.setOnFocusChangeListener((view, focused) -> list.setSelector(focused ? focus : clear));
+        list.setOnFocusChangeListener((view, focused) -> list.setSelector(focused && !list.isInTouchMode() ? focus : clear));
         list.setDrawSelectorOnTop(true);
         list.setOnItemClickListener((parent, view, position, id) -> select.accept(position));
         list.setAdapter(adapter);
@@ -315,22 +316,9 @@ final class LiveBrowser {
             notifyDataSetChanged();
         }
 
-        void highlight(int position) {
-            int previous = selected;
-            selected = position;
-            updateHighlight(previous);
-            updateHighlight(selected);
-        }
-
-        private void updateHighlight(int position) {
-            int visible = position - list.getFirstVisiblePosition();
-            if (visible >= 0 && visible < list.getChildCount()) {
-                list.getChildAt(visible).setBackground(rowBackground(position));
-            }
-        }
-
-        private android.graphics.drawable.Drawable rowBackground(int position) {
-            return position == selected ? background(context, MINT_PANEL, 9, BORDER) : null;
+        int startPosition(int channel, int size) {
+            if (channel < 0 || size < 2) return channel;
+            return (1_000_000 / size) * size + channel;
         }
 
         int index(int position) { return items.isEmpty() ? -1 : position % items.size(); }
@@ -377,7 +365,6 @@ final class LiveBrowser {
             String sub = detail.apply(item);
             lines.body.setText(sub);
             lines.body.setVisibility(sub.isEmpty() ? View.GONE : View.VISIBLE);
-            lines.root.setBackground(rowBackground(position));
             return lines.root;
         }
     }

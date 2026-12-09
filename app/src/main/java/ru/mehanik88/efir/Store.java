@@ -45,8 +45,11 @@ final class Store {
     private static final long GUIDE_LIMIT = 256L * 1024 * 1024;
     private static final long EPG_ONE_LIMIT = 512L * 1024 * 1024;
     private static final long EPG_ONE_CACHE_AGE = 12 * 3_600_000L;
-    private static final String EPG_ONE = "https://cdn.epg.one/edem.xml.gz";
-    private static final String IPTVX = "https://iptvx.one/epg/epg.xml.gz";
+    static final String GABBARIT = "https://gabbarit.page.link/epg";
+    static final String EPG_ONE = "https://cdn.epg.one/epg2.xml.gz";
+    static final String IPTVX = "https://iptvx.one/EPG";
+    private static final String EPG_ONE_MIRROR = "https://cdn.epg.one/edem.xml.gz";
+    private static final String IPTVX_MIRROR = "https://iptvx.one/epg/epg.xml.gz";
     private static final String EPG_PW = "https://epg.pw/xmltv/epg_";
     private static final String EPG_SHARE = "https://epgshare01.online/epgshare01/epg_ripper_";
     private static final Object CATALOG_LOCK = new Object();
@@ -665,7 +668,8 @@ final class Store {
         boolean hasIptvx = false, hasEpgOne = false;
         for (String address : providers) {
             if (cancelled.getAsBoolean()) return guide;
-            Guide loaded = downloadGuide(address, channels, now, true, cancelled);
+            boolean shared = address.equals(GABBARIT) || address.equals(EPG_ONE) || address.equals(IPTVX);
+            Guide loaded = downloadGuide(address, channels, now, !shared, cancelled);
             if (loaded == null) continue;
             merge.accept(loaded);
             if (loaded.schedules.isEmpty()) continue;
@@ -681,13 +685,21 @@ final class Store {
             boolean covered = guide.covers(channels, now);
             if (country.equals("RU")) {
                 if (!hasIptvx && (!covered || guide.lacksDetails(channels, now, false))) {
-                    merge.accept(downloadGuide(IPTVX, channels, now, false, cancelled));
+                    Guide iptvx = providers.contains(IPTVX) ? null : downloadGuide(IPTVX, channels, now, false, cancelled);
+                    if (iptvx == null && !providers.contains(IPTVX_MIRROR)) {
+                        iptvx = downloadGuide(IPTVX_MIRROR, channels, now, false, cancelled);
+                    }
+                    merge.accept(iptvx);
                 }
                 if (!hasEpgOne && !cancelled.getAsBoolean()
                         && (!guide.covers(channels, now) || guide.lacksDetails(channels, now, true))) {
                     boolean trustNumericIds = playlist.guides.stream().anyMatch(Store::isEpgOne)
                             || hasHost(catalog.source.address, "ilook.tv");
-                    merge.accept(epgOneSupplement(catalog, now, trustNumericIds, cancelled));
+                    merge.accept(epgOneSupplement(catalog, now, trustNumericIds, providers.contains(EPG_ONE), cancelled));
+                }
+                if (!providers.contains(GABBARIT) && !cancelled.getAsBoolean() && (!guide.covers(channels, now)
+                        || guide.lacksDetails(channels, now, false) || guide.lacksDetails(channels, now, true))) {
+                    merge.accept(downloadGuide(GABBARIT, channels, now, false, cancelled));
                 }
             } else if (!covered && hasEpgShare(country)) {
                 String region = country.equals("GB") ? "UK1" : country.equals("US") ? "US2" : country + "1";
@@ -701,14 +713,16 @@ final class Store {
         return guide;
     }
 
-    private Guide epgOneSupplement(Catalog catalog, long now, boolean trustNumericIds, BooleanSupplier cancelled) {
+    private Guide epgOneSupplement(Catalog catalog, long now, boolean trustNumericIds,
+                                       boolean primaryTried, BooleanSupplier cancelled) {
         AtomicFile file = epgOneFile(catalog.source);
         GuideCache.Snapshot cached;
         synchronized (GUIDE_LOCK) {
             cached = readGuideFile(file, now);
         }
         if (cached.checkedAt >= catalog.source.updatedAt && now - cached.checkedAt < EPG_ONE_CACHE_AGE) return cached.guide;
-        Guide loaded = downloadGuide(EPG_ONE, catalog.playlist.channels, now, trustNumericIds, cancelled);
+        Guide loaded = primaryTried ? null : downloadGuide(EPG_ONE, catalog.playlist.channels, now, trustNumericIds, cancelled);
+        if (loaded == null) loaded = downloadGuide(EPG_ONE_MIRROR, catalog.playlist.channels, now, trustNumericIds, cancelled);
         if (loaded == null) return cached.guide;
         synchronized (GUIDE_LOCK) {
             if (!cancelled.getAsBoolean()) saveGuide(catalog.source, file, loaded, now, false);
@@ -739,6 +753,7 @@ final class Store {
         if (cancelled.getAsBoolean()) return null;
         long started = System.nanoTime();
         String source = isEpgOne(address) ? "epg_one" : hasHost(address, "iptvx.one") ? "iptvx"
+                : hasHost(address, "gabbarit.page.link") || hasHost(address, "gabbarit.drm-play.com") ? "gabbarit"
                 : hasHost(address, "epg.pw") ? "epg_pw" : hasHost(address, "epgshare01.online") ? "epgshare" : "provider_or_manual";
         long limit = isEpgOne(address) ? EPG_ONE_LIMIT : GUIDE_LIMIT;
         try (Network.Response response = Network.open(address, limit, 7_000, "application/xml, */*")) {
