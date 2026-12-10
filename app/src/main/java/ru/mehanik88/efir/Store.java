@@ -247,6 +247,11 @@ final class Store {
                 preferences.getLong("updated_at", 0));
     }
 
+    long lastPlaylistRefresh(Source source) {
+        return source.id.equals(preferences.getString("playlist_checked_source", ""))
+                ? Math.max(source.updatedAt, preferences.getLong("playlist_checked_time", 0)) : source.updatedAt;
+    }
+
     boolean beginAutomaticPlaylistRefresh(Source source, long now, long retryDelay) {
         String previousSource = preferences.getString("playlist_refresh_source", "");
         long previousTime = preferences.getLong("playlist_refresh_time", 0);
@@ -417,6 +422,15 @@ final class Store {
         }
     }
 
+    private static boolean samePlaylistFile(File first, File second) throws IOException {
+        if (first.length() != second.length()) return false;
+        try (InputStream a = new java.io.BufferedInputStream(new FileInputStream(first));
+             InputStream b = new java.io.BufferedInputStream(new FileInputStream(second))) {
+            for (int value; (value = a.read()) != -1;) if (value != b.read()) return false;
+            return b.read() == -1;
+        }
+    }
+
     private Catalog savePlaylist(String id, String address, String base, String name, InputStream input, Source previous)
             throws IOException {
         return savePlaylist(id, address, base, name, input, previous, editor -> {});
@@ -433,10 +447,23 @@ final class Store {
             }
             Source source = new Source(id, address, base, destination.getName(), name, System.currentTimeMillis());
             Catalog catalog = parseCatalog(source);
+            boolean publicPlaylist = PublicPlaylists.find(address) != null;
+            if (publicPlaylist && catalog.playlist.channels.isEmpty()) {
+                throw new IOException("Открытый источник не вернул телеканалы.");
+            }
             synchronized (CATALOG_LOCK) {
                 Source active = source();
                 if (active == null ? previous != null : previous == null || !active.file.equals(previous.file)) {
                     throw new IOException("Плейлист уже изменён. Повторите обновление.");
+                }
+                if (publicPlaylist && active != null && id.equals(active.id) && base.equals(active.base)
+                        && cachedCatalog(active) != null) {
+                    File previousFile = new File(directory, active.file);
+                    if (previousFile.isFile() && samePlaylistFile(destination, previousFile)) {
+                        preferences.edit().putString("playlist_checked_source", id)
+                                .putLong("playlist_checked_time", source.updatedAt).apply();
+                        return cachedCatalog(active);
+                    }
                 }
                 SharedPreferences.Editor editor = preferences.edit().putString("source_id", source.id)
                         .putString("address", source.address).putString("base", source.base)

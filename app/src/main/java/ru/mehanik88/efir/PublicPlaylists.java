@@ -36,7 +36,8 @@ final class PublicPlaylists {
             new Source("Российское ТВ · AvedEd", "https://raw.githubusercontent.com/AvedEd/russia-iptv/main/output/russia-best.m3u"),
             new Source("Русскоязычные каналы · IPTVru", "https://raw.githubusercontent.com/iptvru/iptv/main/ru(ver48.0).m3u"),
             new Source("ВГТРК", "https://raw.githubusercontent.com/nodir789/IPTV-VGTRK/main/63.m3u"),
-            new Source("Plex US", "https://raw.githubusercontent.com/BuddyChewChew/app-m3u-generator/main/playlists/plex_us.m3u")
+            new Source("Plex US", "https://raw.githubusercontent.com/BuddyChewChew/app-m3u-generator/main/playlists/plex_us.m3u"),
+            new Source("Россия · dearbulut", "https://dearbulut.github.io/iptv/playlists/country/ru.m3u")
     };
 
     static final class Source {

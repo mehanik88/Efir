@@ -21,6 +21,7 @@ import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
 import android.provider.OpenableColumns;
+import android.provider.Settings;
 import android.text.Editable;
 import android.text.InputType;
 import android.text.TextUtils;
@@ -50,6 +51,7 @@ import androidx.recyclerview.widget.GridLayoutManager;
 import androidx.recyclerview.widget.ListAdapter;
 import androidx.recyclerview.widget.RecyclerView;
 
+import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
 import java.net.SocketTimeoutException;
@@ -76,6 +78,8 @@ public class MainActivity extends ScaledActivity {
     private static final int PAGE_SIZE = 30;
     private static final long PLAYLIST_RETRY_AGE = 4 * 3_600_000L;
     private static final long PLAYLIST_AGE = 12 * 3_600_000L;
+    private static final long PUBLIC_PLAYLIST_AGE = 2 * 3_600_000L;
+    private static final long PUBLIC_PLAYLIST_RETRY_AGE = 15 * 60_000L;
     private static final long DISPLAY_REFRESH = 30_000L;
     private static final Locale RU = new Locale("ru", "RU");
     static final DateTimeFormatter CLOCK = DateTimeFormatter.ofPattern("HH:mm", RU);
@@ -86,6 +90,11 @@ public class MainActivity extends ScaledActivity {
     private static final String[] TAB_ICONS = {"spark", "live", "sources"};
     private static final String[] THEME_KEYS = {"day", "night", "system"};
     private static final String[] THEME_NAMES = {"Дневная", "Ночная", "Как в системе"};
+    private final ExecutorService updateWorker = Executors.newSingleThreadExecutor();
+    private boolean checkedAppUpdate, appUpdateWorking;
+    private AppUpdates.Release deferredUpdate;
+    private File pendingInstall;
+    private static final int INSTALL_PERMISSION = 45;
     private final ExecutorService catalogWorker = Executors.newSingleThreadExecutor();
     private final ExecutorService tmdbFileWorker = Executors.newSingleThreadExecutor();
     private final Handler handler = new Handler(Looper.getMainLooper());
@@ -117,6 +126,7 @@ public class MainActivity extends ScaledActivity {
             boolean changed = syncCatalog();
             if ((updateAiring() || changed) && showingGuide()) queueMetadataRefresh();
             else if (changed && visible) render(true);
+            if (savedSource != null && PublicPlaylists.find(savedSource.address) != null) autoRefresh();
             handler.postDelayed(this, DISPLAY_REFRESH);
         }
     };
@@ -194,6 +204,10 @@ public class MainActivity extends ScaledActivity {
         store = new Store(this);
         Ui.applyTheme(this, store.theme(), playbackMenu());
         super.onCreate(state);
+        if (state != null) {
+            String name = state.getString("pending_update_apk", "");
+            if (name.matches("Efir-[0-9.]+[.]apk")) pendingInstall = new File(new File(getCacheDir(), "updates"), name);
+        }
         television = getPackageManager().hasSystemFeature(PackageManager.FEATURE_LEANBACK);
         if (!playbackMenu()) {
             if (state == null) Diagnostics.beginSession();
@@ -334,8 +348,10 @@ public class MainActivity extends ScaledActivity {
     }
 
     private void arrange(Configuration configuration) {
-        landscape = configuration.orientation == Configuration.ORIENTATION_LANDSCAPE;
         Configuration device = getBaseContext().getResources().getConfiguration();
+        int orientation = configuration.orientation == Configuration.ORIENTATION_UNDEFINED
+                ? device.orientation : configuration.orientation;
+        landscape = orientation == Configuration.ORIENTATION_LANDSCAPE;
         int width = layoutDp(device.screenWidthDp);
         int smallestWidth = layoutDp(device.smallestScreenWidthDp);
         remoteLayout = configuration.touchscreen == Configuration.TOUCHSCREEN_NOTOUCH
@@ -410,6 +426,7 @@ public class MainActivity extends ScaledActivity {
     @Override protected void onResume() {
         super.onResume();
         visible = true;
+        if (!playbackMenu() && !checkedAppUpdate) checkAppUpdate(false);
         guideRefresh = store.guideRefresh();
         boolean changed = syncCatalog();
         playLastChannelOnStartup(catalog);
@@ -418,6 +435,8 @@ public class MainActivity extends ScaledActivity {
         if (!playbackMenu() && guideRefreshDue()) startGuide(true);
         else if (changed || showingGuide()) render(true);
         handler.postDelayed(ticker, DISPLAY_REFRESH);
+        if (pendingInstall != null) openAppInstaller(true);
+        else if (deferredUpdate != null) showDeferredAppUpdate();
     }
 
     @Override protected void onPause() {
@@ -437,6 +456,7 @@ public class MainActivity extends ScaledActivity {
         state.putBoolean("playlistMode", playlistMode);
         state.putString("liveGroup", liveGroup);
         state.putString("liveChannel", liveChannel);
+        if (pendingInstall != null) state.putString("pending_update_apk", pendingInstall.getName());
         super.onSaveInstanceState(state);
     }
 
@@ -451,6 +471,7 @@ public class MainActivity extends ScaledActivity {
         store.removeGuideListener(onGuideChanged);
         handler.removeCallbacksAndMessages(null);
         catalogWorker.shutdownNow();
+        updateWorker.shutdownNow();
         tmdbFileWorker.shutdownNow();
         posters.close();
         channelLogos.close();
@@ -525,6 +546,10 @@ public class MainActivity extends ScaledActivity {
     private interface LoadCatalog { Store.Catalog load() throws IOException; }
 
     private void runCatalog(LoadCatalog operation, boolean restore, boolean refresh) {
+        runCatalog(operation, restore, refresh, false);
+    }
+
+    private void runCatalog(LoadCatalog operation, boolean restore, boolean refresh, boolean silent) {
         catalogWorker.execute(() -> {
             try {
                 Store.Catalog loaded = operation.load();
@@ -545,7 +570,11 @@ public class MainActivity extends ScaledActivity {
                         return;
                     }
                     boolean same = savedSource != null && savedSource.id.equals(loaded.source.id);
-                    syncCatalog();
+                    boolean catalogChanged = syncCatalog();
+                    if (silent && !catalogChanged) {
+                        if (visible && tab == SOURCES) render(true);
+                        return;
+                    }
                     Diagnostics.log(this, "playlist_ready", "channels=" + loaded.playlist.channels.size() + " restored=" + restore);
                     if (restore) playLastChannelOnStartup(loaded);
                     updateAiring();
@@ -558,6 +587,11 @@ public class MainActivity extends ScaledActivity {
                     if (isDestroyed()) return;
                     catalogWorking = false;
                     restoringPlaylist = false;
+                    if (silent) {
+                        Diagnostics.log(this, "playlist_refresh_error", "error=" + error.getClass().getSimpleName());
+                        if (visible && tab == SOURCES) render(true);
+                        return;
+                    }
                     sourceError = describe(error);
                     render(true);
                     Toast.makeText(this, sourceError, Toast.LENGTH_LONG).show();
@@ -584,12 +618,20 @@ public class MainActivity extends ScaledActivity {
     }
 
     private void autoRefresh() {
+        Store.Source source = savedSource;
+        if (playbackMenu() || source == null || !source.isRemote() || catalogWorking || checkingPublicPlaylist
+                || configurationWorking) return;
+        boolean publicPlaylist = PublicPlaylists.find(source.address) != null;
+        long age = publicPlaylist ? PUBLIC_PLAYLIST_AGE : PLAYLIST_AGE;
+        long retry = publicPlaylist ? PUBLIC_PLAYLIST_RETRY_AGE : PLAYLIST_RETRY_AGE;
         long now = System.currentTimeMillis();
-        if (!playbackMenu() && savedSource != null && savedSource.isRemote() && !catalogWorking
-                && savedSource.updatedAt + PLAYLIST_AGE <= now
-                && store.beginAutomaticPlaylistRefresh(savedSource, now, PLAYLIST_RETRY_AGE)) {
-            Diagnostics.log(this, "playlist_refresh_start", "automatic=true");
-            fetchPlaylist(savedSource.address, true);
+        if (now - store.lastPlaylistRefresh(source) < age || !store.beginAutomaticPlaylistRefresh(source, now, retry)) return;
+        Diagnostics.log(this, "playlist_refresh_start", "automatic=true public=" + publicPlaylist);
+        if (publicPlaylist) {
+            catalogWorking = true;
+            runCatalog(() -> store.fetch(source.address, source), false, true, true);
+        } else {
+            fetchPlaylist(source.address, true);
         }
     }
 
@@ -1847,8 +1889,118 @@ public class MainActivity extends ScaledActivity {
                 .setPositiveButton("Смотреть канал", (dialog, button) -> play(channel)).setNegativeButton("Закрыть", null).create());
     }
 
+    private void checkAppUpdate(boolean manual) {
+        if (appUpdateWorking) {
+            if (manual) Toast.makeText(this, "Проверка обновления уже идёт.", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        checkedAppUpdate = true;
+        appUpdateWorking = true;
+        String version = appVersion();
+        updateWorker.execute(() -> {
+            try {
+                AppUpdates.Release release = AppUpdates.latest(version);
+                handler.post(() -> {
+                    if (isDestroyed() || isFinishing()) return;
+                    appUpdateWorking = false;
+                    if (release != null) {
+                        deferredUpdate = release;
+                        if (visible) showDeferredAppUpdate();
+                        else Toast.makeText(this, "Доступно обновление «Эфира» " + release.version, Toast.LENGTH_LONG).show();
+                    } else if (manual) {
+                        Toast.makeText(this, "Установлена последняя версия.", Toast.LENGTH_SHORT).show();
+                    }
+                });
+            } catch (IOException | SecurityException error) {
+                Diagnostics.log(this, "app_update_check_error", "error=" + error.getClass().getSimpleName());
+                handler.post(() -> {
+                    if (isDestroyed() || isFinishing()) return;
+                    appUpdateWorking = false;
+                    if (manual) Toast.makeText(this, "Не удалось проверить обновление на GitHub.", Toast.LENGTH_LONG).show();
+                });
+            }
+        });
+    }
+
+    private void showDeferredAppUpdate() {
+        AppUpdates.Release release = deferredUpdate;
+        deferredUpdate = null;
+        showDialog(dialogBuilder().setTitle("Доступен «Эфир» " + release.version)
+                .setMessage("Скачать обновление с GitHub и открыть установщик Android?")
+                .setPositiveButton("Скачать и установить", (dialog, button) -> downloadAppUpdate(release))
+                .setNegativeButton("Позже", null).create());
+    }
+
+    private void downloadAppUpdate(AppUpdates.Release release) {
+        if (appUpdateWorking) return;
+        appUpdateWorking = true;
+        Toast.makeText(this, "Скачиваем обновление…", Toast.LENGTH_SHORT).show();
+        updateWorker.execute(() -> {
+            try {
+                File apk = AppUpdates.download(getApplicationContext(), release);
+                handler.post(() -> {
+                    if (isDestroyed() || isFinishing()) return;
+                    appUpdateWorking = false;
+                    pendingInstall = apk;
+                    if (visible) openAppInstaller(true);
+                    else Toast.makeText(this, "APK загружен. Установка продолжится в «Эфире».", Toast.LENGTH_LONG).show();
+                });
+            } catch (IOException | SecurityException error) {
+                Diagnostics.log(this, "app_update_download_error", "error=" + error.getClass().getSimpleName());
+                handler.post(() -> {
+                    if (isDestroyed() || isFinishing()) return;
+                    appUpdateWorking = false;
+                    String detail = error.getMessage();
+                    Toast.makeText(this, detail != null && detail.matches("(?s).*[А-Яа-яЁё].*") ? detail
+                            : "Не удалось скачать обновление.", Toast.LENGTH_LONG).show();
+                });
+            }
+        });
+    }
+
+    private void openAppInstaller(boolean offerPermission) {
+        File apk = pendingInstall;
+        if (apk == null) return;
+        if (!apk.isFile()) {
+            pendingInstall = null;
+            Toast.makeText(this, "Скачанный APK недоступен. Проверьте обновления ещё раз.", Toast.LENGTH_LONG).show();
+            return;
+        }
+        try {
+            if (!getPackageManager().canRequestPackageInstalls()) {
+                if (!offerPermission) {
+                    pendingInstall = null;
+                    Toast.makeText(this, "Android ожидает разрешение на установку из «Эфира».", Toast.LENGTH_LONG).show();
+                    return;
+                }
+                showDialog(dialogBuilder().setTitle("Разрешение на установку")
+                        .setMessage("Разрешите «Эфиру» устанавливать обновления в настройках Android.")
+                        .setPositiveButton("Открыть настройки", (dialog, button) -> {
+                            try {
+                                startActivityForResult(new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                                        Uri.fromParts("package", getPackageName(), null)), INSTALL_PERMISSION);
+                            } catch (android.content.ActivityNotFoundException | SecurityException error) {
+                                pendingInstall = null;
+                                Toast.makeText(this, "Системные настройки установки недоступны.", Toast.LENGTH_LONG).show();
+                            }
+                        }).setNegativeButton("Отмена", (dialog, button) -> pendingInstall = null)
+                        .setOnCancelListener(dialog -> pendingInstall = null).create());
+                return;
+            }
+            pendingInstall = null;
+            startActivity(AppUpdates.installer(this, apk));
+        } catch (android.content.ActivityNotFoundException | SecurityException error) {
+            pendingInstall = null;
+            Toast.makeText(this, "Системный установщик Android недоступен.", Toast.LENGTH_LONG).show();
+        }
+    }
+
     private void renderSources() {
         title("Настройки", "Версия " + appVersion());
+        if (!playbackMenu()) {
+            content.addView(action("Проверить обновления", "refresh", false, () -> checkAppUpdate(true)), MATCH, dp(this, 46));
+            gap(content, 8);
+        }
         content.addView(action("Масштаб интерфейса · " + uiScale() + "%", "theme", false,
                 () -> showDisplaySlider(true)), MATCH, dp(this, 46));
         gap(content, 22);
@@ -2356,6 +2508,10 @@ public class MainActivity extends ScaledActivity {
 
     @Override protected void onActivityResult(int requestCode, int resultCode, Intent result) {
         super.onActivityResult(requestCode, resultCode, result);
+        if (requestCode == INSTALL_PERMISSION) {
+            openAppInstaller(false);
+            return;
+        }
         if (resultCode != RESULT_OK || result == null || result.getData() == null) return;
         Uri uri = result.getData();
         if (requestCode == IMPORT_CONFIGURATION || requestCode == EXPORT_CONFIGURATION) {

@@ -67,17 +67,26 @@ final class Network {
     }
 
     static Response open(String address, long limit, int timeout, String accept, String agent, String bearer) throws IOException {
-        return open(address, limit, timeout, accept, agent, bearer, "");
+        return open(address, limit, timeout, accept, agent, bearer, "", false);
     }
 
     static Response openMediaProbe(String address, long limit, int timeout, String agent, String referer) throws IOException {
-        return open(address, limit, timeout, "*/*", agent.isEmpty() ? AGENT : agent, "", referer);
+        return open(address, limit, timeout, "*/*", agent.isEmpty() ? AGENT : agent, "", referer, false);
+    }
+
+    static Response openUpdate(String address, long limit, String accept) throws IOException {
+        return open(address, limit, 12_000, accept, AGENT, "", "", true);
     }
 
     private static Response open(String address, long limit, int timeout, String accept, String agent, String bearer,
-                                 String referer) throws IOException {
+                                 String referer, boolean githubUpdate) throws IOException {
         for (int redirects = 0; redirects < 6; redirects++) {
             URL url = new URL(address);
+            if (githubUpdate && (!url.getProtocol().equals("https") || !java.util.Arrays.asList("github.com", "api.github.com",
+                    "release-assets.githubusercontent.com", "objects.githubusercontent.com").contains(url.getHost())
+                    || (url.getPort() != -1 && url.getPort() != 443))) {
+                throw new IOException("Недопустимый адрес обновления.");
+            }
             if (!bearer.isEmpty() && (!"https".equals(url.getProtocol())
                     || !"api.themoviedb.org".equalsIgnoreCase(url.getHost()) || url.getPort() != -1 && url.getPort() != 443)) {
                 throw new IOException("Unexpected metadata API address");
@@ -88,6 +97,9 @@ final class Network {
             connection.setReadTimeout(timeout);
             connection.setRequestProperty("User-Agent", agent);
             connection.setRequestProperty("Accept", accept);
+            if (githubUpdate && url.getHost().equals("api.github.com")) {
+                connection.setRequestProperty("X-GitHub-Api-Version", "2022-11-28");
+            }
             if (!bearer.isEmpty()) connection.setRequestProperty("Authorization", "Bearer " + bearer);
             if (!referer.isEmpty()) connection.setRequestProperty("Referer", referer);
             boolean success = false;
