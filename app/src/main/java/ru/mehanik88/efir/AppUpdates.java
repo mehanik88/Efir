@@ -138,7 +138,9 @@ final class AppUpdates {
         if (!release.digest.contentEquals(actual)) throw new IOException("Контрольная сумма APK не совпала.");
 
         PackageManager manager = context.getPackageManager();
-        PackageInfo archive = manager.getPackageArchiveInfo(apk.getAbsolutePath(), PackageManager.GET_SIGNING_CERTIFICATES);
+        // Android 9 only verifies archive certificates when GET_SIGNATURES is also requested.
+        int archiveFlags = PackageManager.GET_SIGNING_CERTIFICATES | PackageManager.GET_SIGNATURES;
+        PackageInfo archive = manager.getPackageArchiveInfo(apk.getAbsolutePath(), archiveFlags);
         PackageInfo current;
         try {
             current = manager.getPackageInfo(context.getPackageName(), PackageManager.GET_SIGNING_CERTIFICATES);
