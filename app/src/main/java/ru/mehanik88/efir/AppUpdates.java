@@ -25,32 +25,73 @@ import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.Arrays;
 import java.util.HashSet;
+import java.util.Map;
+import java.util.TreeMap;
 
 final class AppUpdates {
     private static final String RELEASE_API = "https://api.github.com/repos/mehanik88/Efir/releases/latest";
+    private static final String HISTORY_API = "https://api.github.com/repos/mehanik88/Efir/contents/docs/DEVELOPMENT.md?ref=v";
     private static final String DOWNLOAD_BASE = "https://github.com/mehanik88/Efir/releases/download/";
     private static final long APK_LIMIT = 64L * 1024 * 1024;
     private static final String VERSION = "\\d{1,5}\\.\\d{1,5}\\.\\d{1,5}";
 
     static final class Release {
-        final String version, url, digest;
+        final String version, url, digest, notes;
         final long size;
 
-        Release(String version, String url, String digest, long size) {
+        Release(String version, String url, String digest, long size, String notes) {
             this.version = version;
             this.url = url;
             this.digest = digest;
             this.size = size;
+            this.notes = notes;
         }
     }
 
     static Release latest(String current) throws IOException {
-        try (Network.Response response = Network.openUpdate(RELEASE_API, 512 * 1024, "application/vnd.github+json")) {
+        return parseRelease(readText(RELEASE_API, "application/vnd.github+json"), current);
+    }
+
+    private static String readText(String url, String accept) throws IOException {
+        try (Network.Response response = Network.openUpdate(url, 512 * 1024, accept)) {
             ByteArrayOutputStream bytes = new ByteArrayOutputStream();
             byte[] buffer = new byte[8192];
             for (int count; (count = response.input.read(buffer)) != -1;) bytes.write(buffer, 0, count);
-            return parseRelease(new String(bytes.toByteArray(), StandardCharsets.UTF_8), current);
+            return new String(bytes.toByteArray(), StandardCharsets.UTF_8);
         }
+    }
+
+    static String changesSince(String installed, Release release) throws IOException {
+        return changesBetween(readText(HISTORY_API + release.version, "application/vnd.github.raw+json"),
+                installed, release.version);
+    }
+
+    static String changesBetween(String history, String installed, String latest) {
+        if (!installed.matches(VERSION) || !latest.matches(VERSION)) return "";
+        Map<String, StringBuilder> versions = new TreeMap<>(AppUpdates::compareVersions);
+        StringBuilder section = null;
+        for (String line : history.split("\\r?\\n")) {
+            if (line.startsWith("## ")) {
+                String version = line.substring(3).trim().replaceFirst("^Что добавилось к ", "");
+                section = version.matches(VERSION) && compareVersions(version, installed) > 0
+                        && compareVersions(version, latest) <= 0
+                        ? versions.computeIfAbsent(version, key -> new StringBuilder()) : null;
+            } else if (section != null) {
+                section.append(line).append('\n');
+            }
+        }
+        StringBuilder result = new StringBuilder();
+        for (Map.Entry<String, StringBuilder> version : versions.entrySet()) {
+            String notes = plainNotes(version.getValue().toString());
+            if (notes.isEmpty()) continue;
+            if (result.length() > 0) result.append("\n\n");
+            result.append(version.getKey()).append('\n').append(notes);
+        }
+        return result.toString();
+    }
+
+    private static String plainNotes(String markdown) {
+        return markdown.trim().replaceAll("(?m)^- ", "• ").replace("**", "").replace("`", "");
     }
 
     static Release parseRelease(String body, String current) throws IOException {
@@ -69,7 +110,7 @@ final class AppUpdates {
                 long size = asset.optLong("size");
                 String digest = asset.optString("digest");
                 if (size > 0 && size <= APK_LIMIT && digest.matches("sha256:[0-9a-f]{64}")) {
-                    return new Release(version, expectedUrl, digest.substring(7), size);
+                    return new Release(version, expectedUrl, digest.substring(7), size, plainNotes(json.optString("body")));
                 }
             }
             throw new IOException("В выпуске GitHub нет APK с контрольной суммой.");

@@ -1925,10 +1925,45 @@ public class MainActivity extends ScaledActivity {
     private void showDeferredAppUpdate() {
         AppUpdates.Release release = deferredUpdate;
         deferredUpdate = null;
-        showDialog(dialogBuilder().setTitle("Доступен «Эфир» " + release.version)
-                .setMessage("Скачать обновление с GitHub и открыть установщик Android?")
-                .setPositiveButton("Скачать и установить", (dialog, button) -> downloadAppUpdate(release))
-                .setNegativeButton("Позже", null).create());
+        String installed = appVersion();
+        AlertDialog.Builder builder = dialogBuilder();
+        Context context = builder.getContext();
+        LinearLayout form = column(context);
+        padding(form, 24, 10, 24, 12);
+        form.addView(text(context, "Установлена версия " + installed + ". Скачать обновление с GitHub?",
+                15, WHITE, 500), MATCH, WRAP);
+        gap(form, 12);
+        TextView toggle = text(context, "Показать изменения ▾", 15, MINT, 700);
+        padding(toggle, 10, 10, 10, 10);
+        form.addView(toggle, MATCH, WRAP);
+        TextView changes = text(context, "Загружаем изменения…", 14, WHITE, 400);
+        padding(changes, 0, 10, 0, 0);
+        changes.setVisibility(View.GONE);
+        form.addView(changes, MATCH, WRAP);
+        AlertDialog dialog = builder.setTitle("Доступен «Эфир» " + release.version).setView(scrollForm(form))
+                .setPositiveButton("Скачать и установить", (d, button) -> downloadAppUpdate(release))
+                .setNegativeButton("Позже", null).create();
+        click(toggle, NAV, 10, 0, () -> {
+            boolean expand = changes.getVisibility() != View.VISIBLE;
+            changes.setVisibility(expand ? View.VISIBLE : View.GONE);
+            toggle.setText(expand ? "Свернуть изменения ▴" : "Показать изменения ▾");
+            if (!expand || changes.getTag() != null) return;
+            changes.setTag(Boolean.TRUE);
+            updateWorker.execute(() -> {
+                String history;
+                try {
+                    history = AppUpdates.changesSince(installed, release);
+                } catch (IOException | SecurityException error) {
+                    history = "";
+                }
+                String notes = history.isEmpty() ? "История изменений недоступна."
+                        + (release.notes.isEmpty() ? "" : "\n\n" + release.version + "\n" + release.notes) : history;
+                handler.post(() -> {
+                    if (dialog.isShowing()) changes.setText(notes);
+                });
+            });
+        });
+        showDialog(dialog);
     }
 
     private void downloadAppUpdate(AppUpdates.Release release) {

@@ -1,6 +1,8 @@
 package ru.mehanik88.efir;
 
+import android.app.AlertDialog;
 import android.app.PictureInPictureParams;
+import android.content.ActivityNotFoundException;
 import android.content.res.Configuration;
 import android.content.Context;
 import android.content.Intent;
@@ -11,8 +13,10 @@ import android.graphics.Insets;
 import android.media.MediaMetadata;
 import android.media.session.MediaSession;
 import android.media.session.PlaybackState;
+import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.provider.Settings;
 import android.text.TextUtils;
 import android.util.Rational;
 import android.view.Gravity;
@@ -53,6 +57,7 @@ import static ru.mehanik88.efir.Ui.*;
 @OptIn(markerClass = UnstableApi.class)
 public final class PlayerActivity extends ScaledActivity {
     private static final int PLAYBACK_MENU = 40;
+    private static final int FLOATING_PERMISSION = 41;
     private static final String[] SCALE_NAMES = {"По размеру экрана", "Заполнить с обрезкой", "Растянуть"};
     private static final int[] SCALE_MODES = {AspectRatioFrameLayout.RESIZE_MODE_FIT,
             AspectRatioFrameLayout.RESIZE_MODE_ZOOM, AspectRatioFrameLayout.RESIZE_MODE_FILL};
@@ -69,7 +74,8 @@ public final class PlayerActivity extends ScaledActivity {
     };
     private PlayerView surface;
     private View compactPipButton, fullPipButton;
-    private boolean pipVideoOnly;
+    private boolean pipVideoOnly, openFloatingWhenReady;
+    private FloatingPlayer floatingPlayer;
     private MediaSession pipSession;
     private FrameLayout root;
     private LinearLayout header, footer, errorPanel, fullControls;
@@ -222,7 +228,7 @@ public final class PlayerActivity extends ScaledActivity {
         fullHeader.addView(iconButton("guide", "Разделы Эфира", this::openChannels), dp(this, 48), dp(this, 48));
         gap(fullHeader, 8);
         fullHeader.addView(iconButton("scale", "Размер изображения", this::showScale), dp(this, 48), dp(this, 48));
-        if (getPackageManager().hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)) {
+        if (supportsFloatingPlayer() || supportsNativePip()) {
             fullPipButton = iconButton("pip", "Картинка в картинке", this::enterPip);
             gap(fullHeader, 8);
             fullHeader.addView(fullPipButton, dp(this, 48), dp(this, 48));
@@ -231,6 +237,14 @@ public final class PlayerActivity extends ScaledActivity {
                     Gravity.TOP | Gravity.END);
             pipParams.setMargins(dp(this, 8), dp(this, 8), dp(this, 8), 0);
             stage.addView(compactPipButton, pipParams);
+            if (supportsFloatingPlayer() && supportsNativePip()) {
+                View.OnLongClickListener nativePip = view -> {
+                    enterNativePip();
+                    return true;
+                };
+                fullPipButton.setOnLongClickListener(nativePip);
+                compactPipButton.setOnLongClickListener(nativePip);
+            }
         }
         fullControls.addView(fullHeader, MATCH, WRAP);
         fullDescription = text(this, "", 14, WHITE, 500);
@@ -350,6 +364,8 @@ public final class PlayerActivity extends ScaledActivity {
     @Override protected void onStart() {
         super.onStart();
         if (surface == null) return;
+        if (floatingPlayer != null) return;
+        FloatingPlayer.dismissActive();
         player = new ExoPlayer.Builder(this).build();
         player.setAudioAttributes(new AudioAttributes.Builder().setUsage(C.USAGE_MEDIA).setContentType(C.AUDIO_CONTENT_TYPE_MOVIE).build(), true);
         player.setHandleAudioBecomingNoisy(true);
@@ -358,9 +374,12 @@ public final class PlayerActivity extends ScaledActivity {
             @Override public void onEvents(Player changed, Player.Events events) {
                 updateOverlay();
                 updatePipPlayback();
+                if (floatingPlayer != null) floatingPlayer.updatePlayback();
+                maybeOpenFloatingPlayer();
             }
 
             @Override public void onVideoSizeChanged(VideoSize size) {
+                if (floatingPlayer != null) floatingPlayer.updateAspect(size);
                 if (isInPictureInPictureMode() && size.width > 0) setPictureInPictureParams(pipParams(size));
             }
 
@@ -424,7 +443,14 @@ public final class PlayerActivity extends ScaledActivity {
             root.removeCallbacks(hideChannelBanner);
         }
         bannerRequested = false;
-        releasePipSession();
+        if (floatingPlayer == null) {
+            releasePipSession();
+            releasePlayer();
+        }
+        super.onStop();
+    }
+
+    private void releasePlayer() {
         if (player != null) {
             Diagnostics.log(this, "player_stop", "menu_open=" + menuOpen);
             position = player.getCurrentPosition();
@@ -433,7 +459,6 @@ public final class PlayerActivity extends ScaledActivity {
             player.release();
             player = null;
         }
-        super.onStop();
     }
 
     @Override protected void onSaveInstanceState(Bundle state) {
@@ -492,11 +517,107 @@ public final class PlayerActivity extends ScaledActivity {
     }
 
     private boolean canEnterPip() {
-        return !pipVideoOnly && !menuOpen && player != null && player.getPlaybackState() == Player.STATE_READY
+        return !pipVideoOnly && floatingPlayer == null && !menuOpen && player != null && player.getPlaybackState() == Player.STATE_READY
                 && player.getVideoSize().width > 0 && player.getVideoSize().height > 0;
     }
 
+    private boolean supportsNativePip() {
+        return getPackageManager().hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE);
+    }
+
+    private boolean supportsFloatingPlayer() {
+        PackageManager manager = getPackageManager();
+        return manager.hasSystemFeature(PackageManager.FEATURE_TOUCHSCREEN)
+                && !manager.hasSystemFeature(PackageManager.FEATURE_LEANBACK)
+                && !manager.hasSystemFeature(PackageManager.FEATURE_RAM_LOW);
+    }
+
     private void enterPip() {
+        if (!canEnterPip()) return;
+        if (!supportsFloatingPlayer()) {
+            enterNativePip();
+            return;
+        }
+        if (Settings.canDrawOverlays(this)) {
+            openFloatingPlayer();
+            return;
+        }
+        AlertDialog.Builder options = dialogBuilder().setTitle("Картинка в картинке")
+                .setMessage("Разрешите «Эфиру» показывать окно поверх других приложений, чтобы менять его размер шестерёнкой.")
+                .setPositiveButton("Разрешить", (dialog, button) -> requestFloatingPermission())
+                .setNegativeButton("Отмена", null);
+        if (supportsNativePip()) options.setNeutralButton("Системное окно", (dialog, button) -> enterNativePip());
+        showDialog(options.create());
+    }
+
+    private void requestFloatingPermission() {
+        try {
+            startActivityForResult(new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                    Uri.fromParts("package", getPackageName(), null)), FLOATING_PERMISSION);
+        } catch (ActivityNotFoundException | SecurityException unavailable) {
+            if (supportsNativePip()) enterNativePip();
+            else Toast.makeText(this, "Настройки плавающих окон недоступны.", Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    @Override protected void onResume() {
+        super.onResume();
+        if (floatingPlayer != null) {
+            closeFloatingPlayer(true);
+            if (live) {
+                root.removeCallbacks(programmeTicker);
+                programmeTicker.run();
+                showChannelBanner();
+            }
+        }
+    }
+
+    @Override public void onWindowFocusChanged(boolean focused) {
+        super.onWindowFocusChanged(focused);
+        if (focused && root != null && openFloatingWhenReady) root.post(this::maybeOpenFloatingPlayer);
+    }
+
+    private void maybeOpenFloatingPlayer() {
+        if (openFloatingWhenReady && hasWindowFocus() && canEnterPip() && !isFinishing()) {
+            openFloatingWhenReady = false;
+            openFloatingPlayer();
+        }
+    }
+
+    private void openFloatingPlayer() {
+        FloatingPlayer window = new FloatingPlayer(this, player, () -> {
+            Intent restore = new Intent(this, PlayerActivity.class).addFlags(Intent.FLAG_ACTIVITY_REORDER_TO_FRONT);
+            startActivity(restore);
+        }, () -> {
+            closeFloatingPlayer(false);
+            finish();
+        });
+        try {
+            window.open(surface);
+        } catch (WindowManager.BadTokenException | SecurityException unavailable) {
+            window.close(surface);
+            if (supportsNativePip()) enterNativePip();
+            else Toast.makeText(this, "Не удалось открыть плавающее окно.", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        floatingPlayer = window;
+        startPipSession();
+        surface.hideController();
+        if (!moveTaskToBack(true)) closeFloatingPlayer(true);
+        updateOverlay();
+    }
+
+    private void closeFloatingPlayer(boolean restoreVideo) {
+        if (floatingPlayer == null) return;
+        FloatingPlayer window = floatingPlayer;
+        floatingPlayer = null;
+        releasePipSession();
+        window.close(restoreVideo ? surface : null);
+        if (restoreVideo) updateOverlay();
+        else releasePlayer();
+    }
+
+    private void enterNativePip() {
         if (!canEnterPip()) return;
         PictureInPictureParams params = pipParams(player.getVideoSize());
         applyPipUi(true);
@@ -788,6 +909,11 @@ public final class PlayerActivity extends ScaledActivity {
 
     @Override protected void onActivityResult(int requestCode, int resultCode, Intent result) {
         super.onActivityResult(requestCode, resultCode, result);
+        if (requestCode == FLOATING_PERMISSION) {
+            openFloatingWhenReady = Settings.canDrawOverlays(this);
+            if (openFloatingWhenReady && root != null) root.post(this::maybeOpenFloatingPlayer);
+            return;
+        }
         if (requestCode != PLAYBACK_MENU) return;
         menuOpen = false;
         surface.requestFocus();
@@ -844,6 +970,7 @@ public final class PlayerActivity extends ScaledActivity {
     }
 
     @Override protected void onDestroy() {
+        closeFloatingPlayer(false);
         releasePipSession();
         catalogWorker.shutdownNow();
         if (channelLogos != null) channelLogos.close();
