@@ -67,19 +67,27 @@ final class Network {
     }
 
     static Response open(String address, long limit, int timeout, String accept, String agent, String bearer) throws IOException {
-        return open(address, limit, timeout, accept, agent, bearer, "", false);
+        return open(address, limit, timeout, accept, agent, bearer, "", false, null);
     }
 
     static Response openMediaProbe(String address, long limit, int timeout, String agent, String referer) throws IOException {
-        return open(address, limit, timeout, "*/*", agent.isEmpty() ? AGENT : agent, "", referer, false);
+        return open(address, limit, timeout, "*/*", agent.isEmpty() ? AGENT : agent, "", referer, false, null);
+    }
+
+    interface ConnectionObserver {
+        void opened(HttpURLConnection connection) throws IOException;
     }
 
     static Response openUpdate(String address, long limit, String accept) throws IOException {
-        return open(address, limit, 12_000, accept, AGENT, "", "", true);
+        return openUpdate(address, limit, accept, null);
+    }
+
+    static Response openUpdate(String address, long limit, String accept, ConnectionObserver observer) throws IOException {
+        return open(address, limit, 12_000, accept, AGENT, "", "", true, observer);
     }
 
     private static Response open(String address, long limit, int timeout, String accept, String agent, String bearer,
-                                 String referer, boolean githubUpdate) throws IOException {
+                                 String referer, boolean githubUpdate, ConnectionObserver observer) throws IOException {
         for (int redirects = 0; redirects < 6; redirects++) {
             URL url = new URL(address);
             if (githubUpdate && (!url.getProtocol().equals("https") || !java.util.Arrays.asList("github.com", "api.github.com",
@@ -104,6 +112,7 @@ final class Network {
             if (!referer.isEmpty()) connection.setRequestProperty("Referer", referer);
             boolean success = false;
             try {
+                if (observer != null) observer.opened(connection);
                 int status = connection.getResponseCode();
                 if (status == 301 || status == 302 || status == 303 || status == 307 || status == 308) {
                     String next = Playlist.resolve(address, connection.getHeaderField("Location"));

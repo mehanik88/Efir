@@ -19,6 +19,8 @@ import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.InterruptedIOException;
+import java.net.HttpURLConnection;
 import java.nio.charset.StandardCharsets;
 import java.security.DigestInputStream;
 import java.security.MessageDigest;
@@ -128,30 +130,84 @@ final class AppUpdates {
         return 0;
     }
 
-    static synchronized File download(Context context, Release release) throws IOException {
+    static final class Download {
+        final Release release;
+        private final Thread worker;
+        volatile long downloaded;
+        volatile boolean verifying;
+        volatile File apk;
+        volatile Exception failure;
+        private HttpURLConnection connection;
+
+        Download(Context context, Release release) {
+            this.release = release;
+            Context app = context.getApplicationContext();
+            worker = new Thread(() -> {
+                try {
+                    apk = download(app, this);
+                } catch (IOException | SecurityException error) {
+                    failure = error;
+                }
+            }, "Efir APK download");
+        }
+
+        void start() { worker.start(); }
+
+        synchronized void cancel() {
+            worker.interrupt();
+            HttpURLConnection active = connection;
+            if (worker.isAlive() && active != null) {
+                new Thread(active::disconnect, "Efir APK disconnect").start();
+            }
+        }
+
+        private synchronized void track(HttpURLConnection active) throws InterruptedIOException {
+            checkInterrupted();
+            connection = active;
+        }
+    }
+
+    private static void checkInterrupted() throws InterruptedIOException {
+        if (Thread.currentThread().isInterrupted()) throw new InterruptedIOException("Загрузка отменена.");
+    }
+
+    private static synchronized File download(Context context, Download task) throws IOException {
+        checkInterrupted();
+        Release release = task.release;
         File directory = new File(context.getCacheDir(), "updates");
         if (!directory.exists() && !directory.mkdirs()) throw new IOException("Не удалось подготовить папку обновлений.");
         File destination = new File(directory, "Efir-" + release.version + ".apk");
         if (destination.isFile() && destination.length() == release.size) {
+            task.downloaded = release.size;
+            task.verifying = true;
             try {
                 verify(context, destination, release);
                 return destination;
+            } catch (InterruptedIOException cancelled) {
+                throw cancelled;
             } catch (IOException ignored) {
                 destination.delete();
+                task.downloaded = 0;
+                task.verifying = false;
             }
         }
         File partial = File.createTempFile("update-", ".apk", directory);
         try {
-            try (Network.Response response = Network.openUpdate(release.url, release.size, "application/octet-stream");
+            try (Network.Response response = Network.openUpdate(release.url, release.size, "application/octet-stream", task::track);
                  FileOutputStream output = new FileOutputStream(partial)) {
                 byte[] buffer = new byte[32768];
                 for (int bytes; (bytes = response.input.read(buffer)) != -1;) {
-                    if (Thread.currentThread().isInterrupted()) throw new IOException("Загрузка отменена.");
+                    checkInterrupted();
                     output.write(buffer, 0, bytes);
+                    task.downloaded += bytes;
                 }
             }
+            task.verifying = true;
             verify(context, partial, release);
-            if (!partial.renameTo(destination)) throw new IOException("Не удалось сохранить APK.");
+            synchronized (task) {
+                checkInterrupted();
+                if (!partial.renameTo(destination)) throw new IOException("Не удалось сохранить APK.");
+            }
             File[] old = directory.listFiles(file -> file.getName().startsWith("Efir-") && file.getName().endsWith(".apk") && !file.equals(destination));
             if (old != null) for (File file : old) file.delete();
             return destination;
@@ -161,6 +217,7 @@ final class AppUpdates {
     }
 
     static void verify(Context context, File apk, Release release) throws IOException {
+        checkInterrupted();
         if (apk.length() != release.size) throw new IOException("APK загружен не полностью.");
         MessageDigest sha256;
         try {
@@ -170,7 +227,7 @@ final class AppUpdates {
         }
         try (InputStream input = new DigestInputStream(new FileInputStream(apk), sha256)) {
             byte[] bytes = new byte[32768];
-            while (input.read(bytes) != -1) { }
+            while (input.read(bytes) != -1) checkInterrupted();
         }
         StringBuilder actual = new StringBuilder(64);
         for (byte value : sha256.digest()) {
@@ -178,6 +235,7 @@ final class AppUpdates {
         }
         if (!release.digest.contentEquals(actual)) throw new IOException("Контрольная сумма APK не совпала.");
 
+        checkInterrupted();
         PackageManager manager = context.getPackageManager();
         // Android 9 only verifies archive certificates when GET_SIGNATURES is also requested.
         int archiveFlags = PackageManager.GET_SIGNING_CERTIFICATES | PackageManager.GET_SIGNATURES;
@@ -188,6 +246,7 @@ final class AppUpdates {
         } catch (PackageManager.NameNotFoundException missing) {
             throw new IOException("Не удалось прочитать установленную версию.", missing);
         }
+        checkInterrupted();
         if (archive == null || !current.packageName.equals(archive.packageName)
                 || !release.version.equals(archive.versionName) || archive.getLongVersionCode() <= current.getLongVersionCode()
                 || !sameSigners(current, archive)) {

@@ -26,6 +26,7 @@ import android.text.Editable;
 import android.text.InputType;
 import android.text.TextUtils;
 import android.text.TextWatcher;
+import android.text.format.Formatter;
 import android.view.Gravity;
 import android.view.KeyEvent;
 import android.view.View;
@@ -91,7 +92,12 @@ public class MainActivity extends ScaledActivity {
     private static final String[] THEME_KEYS = {"day", "night", "system"};
     private static final String[] THEME_NAMES = {"Дневная", "Ночная", "Как в системе"};
     private final ExecutorService updateWorker = Executors.newSingleThreadExecutor();
-    private boolean checkedAppUpdate, appUpdateWorking;
+    private boolean checkedAppUpdate, appUpdateWorking, showDownloadWhenVisible;
+    private AppUpdates.Download appDownload;
+    private AlertDialog downloadDialog;
+    private ProgressBar downloadBar;
+    private TextView downloadStatus;
+    private final Runnable refreshDownload = this::refreshAppDownload;
     private AppUpdates.Release deferredUpdate;
     private File pendingInstall;
     private static final int INSTALL_PERMISSION = 45;
@@ -204,10 +210,14 @@ public class MainActivity extends ScaledActivity {
         store = new Store(this);
         Ui.applyTheme(this, store.theme(), playbackMenu());
         super.onCreate(state);
+        Object retained = getLastNonConfigurationInstance();
+        if (retained instanceof AppUpdates.Download) appDownload = (AppUpdates.Download) retained;
         if (state != null) {
+            showDownloadWhenVisible = state.getBoolean("show_update_download");
             String name = state.getString("pending_update_apk", "");
             if (name.matches("Efir-[0-9.]+[.]apk")) pendingInstall = new File(new File(getCacheDir(), "updates"), name);
         }
+        checkedAppUpdate = appDownload != null || pendingInstall != null;
         television = getPackageManager().hasSystemFeature(PackageManager.FEATURE_LEANBACK);
         if (!playbackMenu()) {
             if (state == null) Diagnostics.beginSession();
@@ -435,12 +445,17 @@ public class MainActivity extends ScaledActivity {
         if (!playbackMenu() && guideRefreshDue()) startGuide(true);
         else if (changed || showingGuide()) render(true);
         handler.postDelayed(ticker, DISPLAY_REFRESH);
-        if (pendingInstall != null) openAppInstaller(true);
-        else if (deferredUpdate != null) showDeferredAppUpdate();
+        if (appDownload != null) {
+            refreshAppDownload();
+            if (showDownloadWhenVisible) showAppDownload();
+        } else if (pendingInstall == null && deferredUpdate != null) {
+            showDeferredAppUpdate();
+        }
     }
 
     @Override protected void onPause() {
         visible = false;
+        handler.removeCallbacks(refreshDownload);
         handler.removeCallbacks(ticker);
         handler.removeCallbacks(metadataRefresh);
         handler.removeCallbacks(visibleArtwork);
@@ -456,6 +471,7 @@ public class MainActivity extends ScaledActivity {
         state.putBoolean("playlistMode", playlistMode);
         state.putString("liveGroup", liveGroup);
         state.putString("liveChannel", liveChannel);
+        state.putBoolean("show_update_download", showDownloadWhenVisible);
         if (pendingInstall != null) state.putString("pending_update_apk", pendingInstall.getName());
         super.onSaveInstanceState(state);
     }
@@ -467,7 +483,13 @@ public class MainActivity extends ScaledActivity {
         render(true);
     }
 
+    @Override public Object onRetainNonConfigurationInstance() {
+        return appDownload;
+    }
+
     @Override protected void onDestroy() {
+        dismissAppDownload();
+        if (appDownload != null && !isChangingConfigurations()) appDownload.cancel();
         store.removeGuideListener(onGuideChanged);
         handler.removeCallbacksAndMessages(null);
         catalogWorker.shutdownNow();
@@ -1967,44 +1989,120 @@ public class MainActivity extends ScaledActivity {
     }
 
     private void downloadAppUpdate(AppUpdates.Release release) {
-        if (appUpdateWorking) return;
-        appUpdateWorking = true;
-        Toast.makeText(this, "Скачиваем обновление…", Toast.LENGTH_SHORT).show();
-        updateWorker.execute(() -> {
-            try {
-                File apk = AppUpdates.download(getApplicationContext(), release);
-                handler.post(() -> {
-                    if (isDestroyed() || isFinishing()) return;
-                    appUpdateWorking = false;
-                    pendingInstall = apk;
-                    if (visible) openAppInstaller(true);
-                    else Toast.makeText(this, "APK загружен. Установка продолжится в «Эфире».", Toast.LENGTH_LONG).show();
-                });
-            } catch (IOException | SecurityException error) {
-                Diagnostics.log(this, "app_update_download_error", "error=" + error.getClass().getSimpleName());
-                handler.post(() -> {
-                    if (isDestroyed() || isFinishing()) return;
-                    appUpdateWorking = false;
-                    String detail = error.getMessage();
-                    Toast.makeText(this, detail != null && detail.matches("(?s).*[А-Яа-яЁё].*") ? detail
-                            : "Не удалось скачать обновление.", Toast.LENGTH_LONG).show();
-                });
-            }
+        if (appUpdateWorking || appDownload != null) return;
+        appDownload = new AppUpdates.Download(this, release);
+        appDownload.start();
+        refreshUpdateAction();
+        showAppDownload();
+        refreshAppDownload();
+    }
+
+    private void showAppDownload() {
+        if (appDownload == null || downloadDialog != null) return;
+        showDownloadWhenVisible = true;
+        AlertDialog.Builder builder = dialogBuilder();
+        Context context = builder.getContext();
+        LinearLayout form = column(context);
+        padding(form, 24, 10, 24, 12);
+        downloadBar = new ProgressBar(context, null, android.R.attr.progressBarStyleHorizontal);
+        downloadBar.setMax(100);
+        downloadBar.setProgressTintList(ColorStateList.valueOf(color(context, MINT)));
+        form.addView(downloadBar, MATCH, WRAP);
+        gap(form, 8);
+        downloadStatus = text(context, "", 15, WHITE, 500);
+        form.addView(downloadStatus, MATCH, WRAP);
+        AlertDialog dialog = builder.setTitle("Скачивание «Эфира» " + appDownload.release.version)
+                .setView(scrollForm(form)).setPositiveButton("Скрыть", (d, button) -> hideAppDownload())
+                .setNegativeButton("Отменить", (d, button) -> cancelAppDownload()).create();
+        dialog.setOnCancelListener(d -> {
+            if (downloadDialog == dialog) hideAppDownload();
         });
+        downloadDialog = dialog;
+        updateDownloadProgress(appDownload);
+        showDialog(dialog);
+    }
+
+    private void updateDownloadProgress(AppUpdates.Download task) {
+        if (downloadDialog == null) return;
+        long bytes = task.downloaded;
+        int progress = (int) (bytes * 100 / task.release.size);
+        boolean waiting = bytes == 0 && !task.verifying;
+        if (downloadBar.isIndeterminate() != waiting) downloadBar.setIndeterminate(waiting);
+        if (!waiting) downloadBar.setProgress(progress);
+        String size = Formatter.formatShortFileSize(this, task.release.size);
+        String status = task.verifying ? "Проверка APK…" : waiting ? "Подключение к GitHub · " + size
+                : progress + "% · " + Formatter.formatShortFileSize(this, bytes) + " из " + size;
+        if (!TextUtils.equals(downloadStatus.getText(), status)) downloadStatus.setText(status);
+    }
+
+    private void refreshAppDownload() {
+        handler.removeCallbacks(refreshDownload);
+        AppUpdates.Download task = appDownload;
+        if (task == null) return;
+        File apk = task.apk;
+        Exception error = task.failure;
+        if (apk == null && error == null) {
+            updateDownloadProgress(task);
+            handler.postDelayed(refreshDownload, 250);
+            return;
+        }
+        appDownload = null;
+        boolean openInstaller = showDownloadWhenVisible;
+        showDownloadWhenVisible = false;
+        dismissAppDownload();
+        pendingInstall = apk;
+        refreshUpdateAction();
+        if (apk != null) {
+            if (openInstaller) openAppInstaller(true);
+            else Toast.makeText(this, "APK загружен. Установка доступна в настройках «Эфира».", Toast.LENGTH_LONG).show();
+        } else {
+            Diagnostics.log(this, "app_update_download_error", "error=" + error.getClass().getSimpleName());
+            String detail = error.getMessage();
+            Toast.makeText(this, detail != null && detail.matches("(?s).*[А-Яа-яЁё].*") ? detail
+                    : "Не удалось скачать обновление.", Toast.LENGTH_LONG).show();
+        }
+    }
+
+    private void cancelAppDownload() {
+        if (appDownload == null) return;
+        appDownload.cancel();
+        appDownload = null;
+        showDownloadWhenVisible = false;
+        handler.removeCallbacks(refreshDownload);
+        dismissAppDownload();
+        refreshUpdateAction();
+        Toast.makeText(this, "Скачивание отменено.", Toast.LENGTH_SHORT).show();
+    }
+
+    private void hideAppDownload() {
+        showDownloadWhenVisible = false;
+        dismissAppDownload();
+    }
+
+    private void dismissAppDownload() {
+        AlertDialog dialog = downloadDialog;
+        downloadDialog = null;
+        downloadBar = null;
+        downloadStatus = null;
+        if (dialog != null) dialog.dismiss();
+    }
+
+    private void refreshUpdateAction() {
+        if (tab == SOURCES) render(true);
     }
 
     private void openAppInstaller(boolean offerPermission) {
         File apk = pendingInstall;
         if (apk == null) return;
         if (!apk.isFile()) {
-            pendingInstall = null;
+            clearPendingInstall();
             Toast.makeText(this, "Скачанный APK недоступен. Проверьте обновления ещё раз.", Toast.LENGTH_LONG).show();
             return;
         }
         try {
             if (!getPackageManager().canRequestPackageInstalls()) {
                 if (!offerPermission) {
-                    pendingInstall = null;
+                    clearPendingInstall();
                     Toast.makeText(this, "Android ожидает разрешение на установку из «Эфира».", Toast.LENGTH_LONG).show();
                     return;
                 }
@@ -2015,25 +2113,38 @@ public class MainActivity extends ScaledActivity {
                                 startActivityForResult(new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
                                         Uri.fromParts("package", getPackageName(), null)), INSTALL_PERMISSION);
                             } catch (android.content.ActivityNotFoundException | SecurityException error) {
-                                pendingInstall = null;
+                                clearPendingInstall();
                                 Toast.makeText(this, "Системные настройки установки недоступны.", Toast.LENGTH_LONG).show();
                             }
                         }).setNegativeButton("Отмена", (dialog, button) -> pendingInstall = null)
                         .setOnCancelListener(dialog -> pendingInstall = null).create());
                 return;
             }
-            pendingInstall = null;
+            clearPendingInstall();
             startActivity(AppUpdates.installer(this, apk));
         } catch (android.content.ActivityNotFoundException | SecurityException error) {
-            pendingInstall = null;
+            clearPendingInstall();
             Toast.makeText(this, "Системный установщик Android недоступен.", Toast.LENGTH_LONG).show();
         }
+    }
+
+    private void clearPendingInstall() {
+        pendingInstall = null;
+        refreshUpdateAction();
     }
 
     private void renderSources() {
         title("Настройки", "Версия " + appVersion());
         if (!playbackMenu()) {
-            content.addView(action("Проверить обновления", "refresh", false, () -> checkAppUpdate(true)), MATCH, dp(this, 46));
+            String updateLabel = appDownload != null ? "Ход скачивания обновления"
+                    : pendingInstall != null ? "Установить обновление" : "Проверить обновления";
+            View update = action(updateLabel, "refresh", false, () -> {
+                if (appDownload != null) showAppDownload();
+                else if (pendingInstall != null) openAppInstaller(true);
+                else checkAppUpdate(true);
+            });
+            update.setTag("action-update");
+            content.addView(update, MATCH, dp(this, 46));
             gap(content, 8);
         }
         content.addView(action("Масштаб интерфейса · " + uiScale() + "%", "theme", false,
