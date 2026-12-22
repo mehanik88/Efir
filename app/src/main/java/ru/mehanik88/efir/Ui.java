@@ -268,6 +268,10 @@ final class Ui {
                     canvas.restore();
                 }
                 break;
+            case "pip":
+                canvas.drawRoundRect(2.5f, 4.5f, 21.5f, 19.5f, 2, 2, paint);
+                canvas.drawRect(11, 11, 18, 16, paint);
+                break;
             case "scale":
                 canvas.drawRoundRect(2.5f, 4.5f, 21.5f, 19.5f, 2, 2, paint);
                 path(canvas, paint, 7, 15, 17, 9);

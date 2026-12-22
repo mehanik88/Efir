@@ -28,7 +28,8 @@
         </provider>
         <activity
             android:name=".PlayerActivity"
-            android:configChanges="orientation|screenSize|keyboardHidden|screenLayout"
+            android:supportsPictureInPicture="true"
+            android:configChanges="orientation|screenSize|smallestScreenSize|keyboardHidden|screenLayout"
             android:exported="false" />
         <activity
             android:name=".PlaybackMenuActivity"

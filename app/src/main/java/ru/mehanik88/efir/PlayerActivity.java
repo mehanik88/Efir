@@ -1,6 +1,6 @@
 package ru.mehanik88.efir;
 
-import android.app.AlertDialog;
+import android.app.PictureInPictureParams;
 import android.content.res.Configuration;
 import android.content.Context;
 import android.content.Intent;
@@ -8,9 +8,13 @@ import android.content.pm.ActivityInfo;
 import android.content.pm.PackageManager;
 import android.graphics.Color;
 import android.graphics.Insets;
+import android.media.MediaMetadata;
+import android.media.session.MediaSession;
+import android.media.session.PlaybackState;
 import android.os.Build;
 import android.os.Bundle;
 import android.text.TextUtils;
+import android.util.Rational;
 import android.view.Gravity;
 import android.view.KeyEvent;
 import android.view.View;
@@ -20,6 +24,7 @@ import android.view.WindowManager;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.TextView;
+import android.widget.Toast;
 
 import androidx.annotation.OptIn;
 import androidx.media3.common.AudioAttributes;
@@ -28,6 +33,7 @@ import androidx.media3.common.MediaItem;
 import androidx.media3.common.MimeTypes;
 import androidx.media3.common.PlaybackException;
 import androidx.media3.common.Player;
+import androidx.media3.common.VideoSize;
 import androidx.media3.common.util.UnstableApi;
 import androidx.media3.datasource.DefaultHttpDataSource;
 import androidx.media3.exoplayer.ExoPlayer;
@@ -62,6 +68,9 @@ public final class PlayerActivity extends ScaledActivity {
         updateOverlay();
     };
     private PlayerView surface;
+    private View compactPipButton, fullPipButton;
+    private boolean pipVideoOnly;
+    private MediaSession pipSession;
     private FrameLayout root;
     private LinearLayout header, footer, errorPanel, fullControls;
     private TextView errorText, title, fullTitle, footerDescription, fullDescription;
@@ -127,6 +136,7 @@ public final class PlayerActivity extends ScaledActivity {
         createUi();
         Ui.updateSystemBars(this);
         applyFullScreen();
+        if (isInPictureInPictureMode()) applyPipUi(true);
         if (live) {
             store.rememberChannel(extra("source_id"), extra("channel_key"));
             loadChannels();
@@ -147,7 +157,7 @@ public final class PlayerActivity extends ScaledActivity {
         root = new FrameLayout(this);
         root.setBackgroundColor(Color.BLACK);
         root.setOnApplyWindowInsetsListener((view, insets) -> {
-            if (fullScreen) view.setPadding(0, 0, 0, 0);
+            if (fullScreen || pipVideoOnly) view.setPadding(0, 0, 0, 0);
             else if (Build.VERSION.SDK_INT >= 30) {
                 Insets edges = insets.getInsets(WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
                 view.setPadding(edges.left, edges.top, edges.right, edges.bottom);
@@ -212,6 +222,16 @@ public final class PlayerActivity extends ScaledActivity {
         fullHeader.addView(iconButton("guide", "Разделы Эфира", this::openChannels), dp(this, 48), dp(this, 48));
         gap(fullHeader, 8);
         fullHeader.addView(iconButton("scale", "Размер изображения", this::showScale), dp(this, 48), dp(this, 48));
+        if (getPackageManager().hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)) {
+            fullPipButton = iconButton("pip", "Картинка в картинке", this::enterPip);
+            gap(fullHeader, 8);
+            fullHeader.addView(fullPipButton, dp(this, 48), dp(this, 48));
+            compactPipButton = iconButton("pip", "Картинка в картинке", this::enterPip);
+            FrameLayout.LayoutParams pipParams = new FrameLayout.LayoutParams(dp(this, 44), dp(this, 44),
+                    Gravity.TOP | Gravity.END);
+            pipParams.setMargins(dp(this, 8), dp(this, 8), dp(this, 8), 0);
+            stage.addView(compactPipButton, pipParams);
+        }
         fullControls.addView(fullHeader, MATCH, WRAP);
         fullDescription = text(this, "", 14, WHITE, 500);
         fullDescription.setTextColor(WHITE);
@@ -335,6 +355,15 @@ public final class PlayerActivity extends ScaledActivity {
         player.setHandleAudioBecomingNoisy(true);
         surface.setPlayer(player);
         player.addListener(new Player.Listener() {
+            @Override public void onEvents(Player changed, Player.Events events) {
+                updateOverlay();
+                updatePipPlayback();
+            }
+
+            @Override public void onVideoSizeChanged(VideoSize size) {
+                if (isInPictureInPictureMode() && size.width > 0) setPictureInPictureParams(pipParams(size));
+            }
+
             @Override public void onPlaybackStateChanged(int state) {
                 Diagnostics.log(PlayerActivity.this, "player_state", "state=" + state);
             }
@@ -353,10 +382,11 @@ public final class PlayerActivity extends ScaledActivity {
                 errorText.setText(error.errorCode == PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS
                         ? "Сервер отклонил запрос на воспроизведение."
                         : "Не удалось воспроизвести поток. Проверьте соединение и попробуйте снова.");
-                errorPanel.setVisibility(View.VISIBLE);
+                errorPanel.setVisibility(pipVideoOnly ? View.GONE : View.VISIBLE);
             }
         });
         prepare();
+        if (pipVideoOnly) startPipSession();
         if (live) {
             programmeTicker.run();
             showChannelBanner();
@@ -394,6 +424,7 @@ public final class PlayerActivity extends ScaledActivity {
             root.removeCallbacks(hideChannelBanner);
         }
         bannerRequested = false;
+        releasePipSession();
         if (player != null) {
             Diagnostics.log(this, "player_stop", "menu_open=" + menuOpen);
             position = player.getCurrentPosition();
@@ -433,10 +464,15 @@ public final class PlayerActivity extends ScaledActivity {
 
     @Override public void onConfigurationChanged(Configuration configuration) {
         super.onConfigurationChanged(configuration);
+        if (pipVideoOnly || isInPictureInPictureMode()) return;
+        updateFullScreenFor(configuration);
+        if (surface != null) applyFullScreen();
+    }
+
+    private void updateFullScreenFor(Configuration configuration) {
         boolean wide = landscape(configuration);
         if (!wide) compactLandscape = false;
         fullScreen = forcedLandscape || (wide && !compactLandscape);
-        if (surface != null) applyFullScreen();
     }
 
     private static boolean landscape(Configuration configuration) {
@@ -444,10 +480,129 @@ public final class PlayerActivity extends ScaledActivity {
     }
 
     private void updateOverlay() {
-        boolean controls = fullScreen && surface.isControllerFullyVisible();
-        if (fullControls != null) fullControls.setVisibility(controls ? View.VISIBLE : View.GONE);
-        if (channelBanner != null) channelBanner.setVisibility(fullScreen && !controls && bannerRequested && !menuOpen
-                ? View.VISIBLE : View.GONE);
+        boolean controls = !pipVideoOnly && surface.isControllerFullyVisible();
+        if (fullControls != null) fullControls.setVisibility(fullScreen && controls ? View.VISIBLE : View.GONE);
+        if (channelBanner != null) channelBanner.setVisibility(!pipVideoOnly && fullScreen && !controls
+                && bannerRequested && !menuOpen ? View.VISIBLE : View.GONE);
+        if (fullPipButton != null) {
+            boolean available = canEnterPip();
+            fullPipButton.setVisibility(available ? View.VISIBLE : View.GONE);
+            compactPipButton.setVisibility(available && !fullScreen && controls ? View.VISIBLE : View.GONE);
+        }
+    }
+
+    private boolean canEnterPip() {
+        return !pipVideoOnly && !menuOpen && player != null && player.getPlaybackState() == Player.STATE_READY
+                && player.getVideoSize().width > 0 && player.getVideoSize().height > 0;
+    }
+
+    private void enterPip() {
+        if (!canEnterPip()) return;
+        PictureInPictureParams params = pipParams(player.getVideoSize());
+        applyPipUi(true);
+        try {
+            if (enterPictureInPictureMode(params)) return;
+        } catch (IllegalArgumentException | IllegalStateException unavailable) {
+            Diagnostics.log(this, "pip_unavailable", "error=" + unavailable.getClass().getSimpleName());
+        }
+        applyPipUi(false);
+        Toast.makeText(this, "Режим «Картинка в картинке» недоступен.", Toast.LENGTH_SHORT).show();
+    }
+
+    private static PictureInPictureParams pipParams(VideoSize size) {
+        // Android limits PiP window proportions. FIT still preserves the exact video proportions.
+        Rational windowRatio = new Rational(16, 9);
+        if (size.width > 0 && size.height > 0) {
+            double ratio = size.width * (double) size.pixelWidthHeightRatio / size.height;
+            if (ratio <= 100d / 239) windowRatio = new Rational(100, 239);
+            else if (ratio >= 239d / 100) windowRatio = new Rational(239, 100);
+            else if (size.pixelWidthHeightRatio == 1f) windowRatio = new Rational(size.width, size.height);
+            else windowRatio = new Rational((int) Math.ceil(ratio * 10_000), 10_000);
+        }
+        PictureInPictureParams.Builder params = new PictureInPictureParams.Builder().setAspectRatio(windowRatio);
+        if (Build.VERSION.SDK_INT >= 31) params.setSeamlessResizeEnabled(true);
+        return params.build();
+    }
+
+    @Override public void onPictureInPictureModeChanged(boolean inPip, Configuration configuration) {
+        super.onPictureInPictureModeChanged(inPip, configuration);
+        if (surface == null) return;
+        if (!inPip) updateFullScreenFor(configuration);
+        applyPipUi(inPip);
+    }
+
+    private void applyPipUi(boolean inPip) {
+        pipVideoOnly = inPip;
+        remoteKey = KeyEvent.KEYCODE_UNKNOWN;
+        if (inPip) {
+            bannerRequested = false;
+            header.setVisibility(View.GONE);
+            footer.setVisibility(View.GONE);
+            errorPanel.setVisibility(View.GONE);
+            surface.hideController();
+            startPipSession();
+        } else {
+            releasePipSession();
+            errorPanel.setVisibility(player != null && player.getPlayerError() != null ? View.VISIBLE : View.GONE);
+        }
+        surface.setUseController(!inPip);
+        surface.setShowBuffering(inPip ? PlayerView.SHOW_BUFFERING_NEVER : PlayerView.SHOW_BUFFERING_WHEN_PLAYING);
+        surface.setArtworkDisplayMode(inPip ? PlayerView.ARTWORK_DISPLAY_MODE_OFF : PlayerView.ARTWORK_DISPLAY_MODE_FIT);
+        if (surface.getSubtitleView() != null) surface.getSubtitleView().setVisibility(inPip ? View.GONE : View.VISIBLE);
+        surface.setResizeMode(inPip ? AspectRatioFrameLayout.RESIZE_MODE_FIT : SCALE_MODES[scale]);
+        if (inPip) {
+            updateOverlay();
+            root.requestApplyInsets();
+        } else {
+            applyFullScreen();
+        }
+    }
+
+    private void startPipSession() {
+        if (pipSession == null) {
+            pipSession = new MediaSession(this, "EfirPiP");
+            pipSession.setCallback(new MediaSession.Callback() {
+                @Override public void onPlay() { if (player != null) player.play(); }
+                @Override public void onPause() { if (player != null) player.pause(); }
+                @Override public void onSeekTo(long position) {
+                    if (player != null && player.isCurrentMediaItemSeekable()) player.seekTo(position);
+                }
+                @Override public void onRewind() {
+                    if (player != null && player.isCurrentMediaItemSeekable()) player.seekBack();
+                }
+                @Override public void onFastForward() {
+                    if (player != null && player.isCurrentMediaItemSeekable()) player.seekForward();
+                }
+            });
+            long duration = player == null ? C.TIME_UNSET : player.getDuration();
+            if (duration > 0) {
+                pipSession.setMetadata(new MediaMetadata.Builder().putLong(MediaMetadata.METADATA_KEY_DURATION, duration).build());
+            }
+        }
+        updatePipPlayback();
+        pipSession.setActive(true);
+    }
+
+    private void updatePipPlayback() {
+        if (pipSession == null || player == null) return;
+        long actions = PlaybackState.ACTION_PLAY | PlaybackState.ACTION_PAUSE | PlaybackState.ACTION_PLAY_PAUSE;
+        if (player.isCurrentMediaItemSeekable()) {
+            actions |= PlaybackState.ACTION_SEEK_TO | PlaybackState.ACTION_REWIND | PlaybackState.ACTION_FAST_FORWARD;
+        }
+        int state = PlaybackState.STATE_PAUSED;
+        if (player.isPlaying()) state = PlaybackState.STATE_PLAYING;
+        else if (player.getPlayWhenReady() && player.getPlaybackState() == Player.STATE_BUFFERING) {
+            state = PlaybackState.STATE_BUFFERING;
+        }
+        pipSession.setPlaybackState(new PlaybackState.Builder().setActions(actions)
+                .setState(state, player.getCurrentPosition(), player.isPlaying() ? player.getPlaybackParameters().speed : 0f)
+                .build());
+    }
+
+    private void releasePipSession() {
+        if (pipSession == null) return;
+        pipSession.release();
+        pipSession = null;
     }
 
     private void showScale() {
@@ -482,6 +637,7 @@ public final class PlayerActivity extends ScaledActivity {
     }
 
     @Override public boolean dispatchKeyEvent(KeyEvent event) {
+        if (pipVideoOnly) return super.dispatchKeyEvent(event);
         int key = event.getKeyCode();
         if (key == remoteKey && key != KeyEvent.KEYCODE_UNKNOWN) {
             if (event.getAction() == KeyEvent.ACTION_UP) {
@@ -688,13 +844,15 @@ public final class PlayerActivity extends ScaledActivity {
     }
 
     @Override protected void onDestroy() {
+        releasePipSession();
         catalogWorker.shutdownNow();
         if (channelLogos != null) channelLogos.close();
         super.onDestroy();
     }
 
     @Override public void onBackPressed() {
-        if (surface != null && surface.isControllerFullyVisible()) {
+        if (pipVideoOnly) super.onBackPressed();
+        else if (surface != null && surface.isControllerFullyVisible()) {
             surface.hideController();
             surface.setControllerShowTimeoutMs(5000);
         }
