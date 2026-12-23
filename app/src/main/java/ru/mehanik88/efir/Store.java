@@ -25,6 +25,7 @@ import java.io.OutputStreamWriter;
 import java.io.Reader;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
@@ -46,6 +47,8 @@ import java.util.zip.ZipInputStream;
 import java.util.zip.ZipOutputStream;
 
 final class Store {
+    private static final String PERSONAL_PLAYLISTS = "personal_playlists";
+    private static final int PERSONAL_PLAYLISTS_LIMIT = 192 * 1024;
     private static final long PLAYLIST_LIMIT = 40L * 1024 * 1024;
     private static final long GUIDE_LIMIT = 256L * 1024 * 1024;
     private static final long EPG_ONE_LIMIT = 512L * 1024 * 1024;
@@ -247,6 +250,91 @@ final class Store {
                 preferences.getLong("updated_at", 0));
     }
 
+    Map<String, String> personalPlaylists() {
+        synchronized (CATALOG_LOCK) {
+            String saved = preferences.getString(PERSONAL_PLAYLISTS, null);
+            if (saved != null) {
+                try {
+                    return readPersonalPlaylists(new JSONArray(saved));
+                } catch (JSONException | IOException ignored) {
+                    // Recover the currently connected subscription if the saved list cannot be read.
+                }
+            }
+            Map<String, String> legacy = new LinkedHashMap<>();
+            rememberLegacyPlaylist(legacy, source());
+            return legacy;
+        }
+    }
+
+    private static void rememberLegacyPlaylist(Map<String, String> playlists, Source source) {
+        if (source != null) rememberLegacyPlaylist(playlists, source.address, source.name);
+    }
+
+    private static void rememberLegacyPlaylist(Map<String, String> playlists, String address, String name) {
+        String link = Playlist.resolve("", address);
+        if (!link.isEmpty() && PublicPlaylists.find(link) == null) {
+            playlists.putIfAbsent(link, name.isEmpty() ? playlistName(link) : name);
+        }
+    }
+
+    void savePersonalPlaylist(String address, String name) throws IOException {
+        synchronized (CATALOG_LOCK) {
+            String link = Playlist.resolve("", address);
+            if (link.isEmpty()) throw new IOException("Введите ссылку HTTP или HTTPS.");
+            Map<String, String> playlists = personalPlaylists();
+            String title = name.trim();
+            playlists.put(link, title.isEmpty() ? playlistName(link) : title);
+            String encoded = personalPlaylistsJson(playlists).toString();
+            if (!preferences.edit().putString(PERSONAL_PLAYLISTS, encoded).commit()) {
+                throw new IOException("Не удалось сохранить плейлист в «Мои каналы».");
+            }
+        }
+    }
+
+    private static String playlistName(String address) {
+        PublicPlaylists.Source preset = PublicPlaylists.find(address);
+        String host = Uri.parse(address).getHost();
+        return preset != null ? preset.name : host == null ? "Подписка M3U" : host;
+    }
+
+    private static Map<String, String> readPersonalPlaylists(JSONArray data) throws IOException, JSONException {
+        checkPersonalPlaylistsSize(data);
+        Map<String, String> playlists = new LinkedHashMap<>();
+        for (int i = 0; i < data.length(); i++) {
+            JSONObject item = data.getJSONObject(i);
+            String address = Playlist.resolve("", item.getString("address"));
+            String name = item.getString("name").trim();
+            if (address.isEmpty() || name.isEmpty()) throw new IOException("Некорректный плейлист в «Моих каналах».");
+            playlists.put(address, name);
+        }
+        return playlists;
+    }
+
+    private static JSONArray personalPlaylistsJson(Map<String, String> playlists) throws IOException {
+        JSONArray data = new JSONArray();
+        try {
+            for (Map.Entry<String, String> playlist : playlists.entrySet()) {
+                data.put(new JSONObject().put("address", playlist.getKey()).put("name", playlist.getValue()));
+            }
+        } catch (JSONException invalid) {
+            throw new IOException("Не удалось сохранить список «Мои каналы».", invalid);
+        }
+        checkPersonalPlaylistsSize(data);
+        return data;
+    }
+
+    private static void checkPersonalPlaylistsSize(JSONArray data) throws IOException {
+        if (data.toString().getBytes(StandardCharsets.UTF_8).length > PERSONAL_PLAYLISTS_LIMIT) {
+            throw new IOException("Список «Мои каналы» превышает допустимый размер.");
+        }
+    }
+
+    private void saveLegacyPlaylists(SharedPreferences.Editor editor) throws IOException {
+        if (!preferences.contains(PERSONAL_PLAYLISTS)) {
+            editor.putString(PERSONAL_PLAYLISTS, personalPlaylistsJson(personalPlaylists()).toString());
+        }
+    }
+
     long lastPlaylistRefresh(Source source) {
         return source.id.equals(preferences.getString("playlist_checked_source", ""))
                 ? Math.max(source.updatedAt, preferences.getLong("playlist_checked_time", 0)) : source.updatedAt;
@@ -284,10 +372,8 @@ final class Store {
 
     Catalog fetch(String address, Source previous) throws IOException {
         try (Network.Response response = Network.open(address, PLAYLIST_LIMIT, 12_000, "*/*")) {
-            String host = Uri.parse(address).getHost();
             String id = previous != null && previous.address.equals(address) ? previous.id : UUID.randomUUID().toString();
-            PublicPlaylists.Source preset = PublicPlaylists.find(address);
-            String name = preset != null ? preset.name : host == null ? "Подписка M3U" : host;
+            String name = personalPlaylists().getOrDefault(address, playlistName(address));
             return savePlaylist(id, address, response.url, name, response.input, previous);
         }
     }
@@ -320,7 +406,8 @@ final class Store {
                         .put("video_scale", videoScale()).put("playback_transparency", playbackTransparency())
                         .put("airing_time_order", airingTimeOrder()).put("airing_rating_source", airingRatingSource())
                         .put("manual_guide", manualGuide()).put("guide_refresh", guideRefresh().name())
-                        .put("public_guide", findPublicGuide());
+                        .put("public_guide", findPublicGuide())
+                        .put(PERSONAL_PLAYLISTS, personalPlaylistsJson(personalPlaylists()));
                 if (source != null) {
                     data.put("playlist", new JSONObject().put("address", source.address)
                             .put("base", source.base).put("name", source.name)
@@ -356,10 +443,15 @@ final class Store {
                 JSONObject data = new JSONObject(new String(json.toByteArray(), StandardCharsets.UTF_8));
                 if (data.getInt("format") != 1) throw new IOException("Формат резервной копии не поддерживается.");
                 Consumer<SharedPreferences.Editor> settings = backupSettings(data);
+                String personal = data.has(PERSONAL_PLAYLISTS)
+                        ? personalPlaylistsJson(readPersonalPlaylists(data.getJSONArray(PERSONAL_PLAYLISTS))).toString() : null;
                 if (!data.has("playlist")) {
-                    SharedPreferences.Editor editor = preferences.edit();
-                    settings.accept(editor);
-                    if (!editor.commit()) throw new IOException("Не удалось сохранить конфигурацию.");
+                    synchronized (CATALOG_LOCK) {
+                        SharedPreferences.Editor editor = preferences.edit();
+                        settings.accept(editor);
+                        if (personal != null) editor.putString(PERSONAL_PLAYLISTS, personal);
+                        if (!editor.commit()) throw new IOException("Не удалось сохранить конфигурацию.");
+                    }
                     return;
                 }
                 JSONObject source = data.getJSONObject("playlist");
@@ -371,9 +463,17 @@ final class Store {
                 }
                 String id = UUID.randomUUID().toString();
                 String recent = source.getJSONArray("recent").toString();
+                String name = source.getString("name");
                 requireBackupEntry(zip, "playlist.m3u");
-                savePlaylist(id, address, base, source.getString("name"), zip, previous, editor -> {
+                savePlaylist(id, address, base, name, zip, previous, editor -> {
                     settings.accept(editor);
+                    if (personal != null) {
+                        editor.putString(PERSONAL_PLAYLISTS, personal);
+                    } else {
+                        Map<String, String> legacy = personalPlaylists();
+                        rememberLegacyPlaylist(legacy, address, name);
+                        editor.putString(PERSONAL_PLAYLISTS, personalPlaylistsJson(legacy).toString());
+                    }
                     editor.putString("recent_channels_" + id, recent);
                 });
             }
@@ -431,13 +531,17 @@ final class Store {
         }
     }
 
+    private interface PlaylistSettings {
+        void apply(SharedPreferences.Editor editor) throws IOException;
+    }
+
     private Catalog savePlaylist(String id, String address, String base, String name, InputStream input, Source previous)
             throws IOException {
         return savePlaylist(id, address, base, name, input, previous, editor -> {});
     }
 
     private Catalog savePlaylist(String id, String address, String base, String name, InputStream input, Source previous,
-                                 Consumer<SharedPreferences.Editor> settings) throws IOException {
+                                 PlaylistSettings settings) throws IOException {
         File destination = File.createTempFile("playlist-", ".m3u", directory);
         boolean saved = false;
         try {
@@ -456,7 +560,7 @@ final class Store {
                 if (active == null ? previous != null : previous == null || !active.file.equals(previous.file)) {
                     throw new IOException("Плейлист уже изменён. Повторите обновление.");
                 }
-                if (publicPlaylist && active != null && id.equals(active.id) && base.equals(active.base)
+                if (publicPlaylist && active != null && id.equals(active.id) && base.equals(active.base) && name.equals(active.name)
                         && cachedCatalog(active) != null) {
                     File previousFile = new File(directory, active.file);
                     if (previousFile.isFile() && samePlaylistFile(destination, previousFile)) {
@@ -469,7 +573,8 @@ final class Store {
                         .putString("address", source.address).putString("base", source.base)
                         .putString("playlist_file", source.file).putString("name", source.name)
                         .putLong("updated_at", source.updatedAt);
-                settings.accept(editor);
+                saveLegacyPlaylists(editor);
+                settings.apply(editor);
                 if (!editor.commit()) throw new IOException("Не удалось сохранить плейлист.");
                 currentCatalog = catalog;
                 saved = true;
@@ -489,8 +594,10 @@ final class Store {
             Source active = source();
             if (active == null) return;
             if (source == null || !active.file.equals(source.file)) throw new IOException("Плейлист уже изменён.");
-            if (!preferences.edit().remove("source_id").remove("address").remove("base").remove("playlist_file")
-                    .remove("name").remove("updated_at").commit()) throw new IOException("Не удалось удалить подписку.");
+            SharedPreferences.Editor editor = preferences.edit().remove("source_id").remove("address").remove("base")
+                    .remove("playlist_file").remove("name").remove("updated_at");
+            saveLegacyPlaylists(editor);
+            if (!editor.commit()) throw new IOException("Не удалось удалить подписку.");
             currentCatalog = null;
             new File(directory, source.file).delete();
             clearSourceData(source);

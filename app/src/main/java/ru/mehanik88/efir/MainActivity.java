@@ -658,12 +658,19 @@ public class MainActivity extends ScaledActivity {
     }
 
     private void fetchPlaylist(String address, boolean refresh) {
-        if (catalogWorking) return;
-        Store.Source previous = savedSource;
+        fetchPlaylist(address, refresh, null);
+    }
+
+    private void fetchPlaylist(String address, boolean refresh, String personalName) {
+        if (catalogWorking || configurationWorking) return;
+        Store.Source previous = store.source();
         catalogWorking = true;
         sourceError = "";
         render(true);
-        runCatalog(() -> store.fetch(address, previous), false, refresh);
+        runCatalog(() -> {
+            if (personalName != null) store.savePersonalPlaylist(address, personalName);
+            return store.fetch(address, previous);
+        }, false, refresh);
     }
 
     private void startGuide(boolean keepCached) {
@@ -2177,14 +2184,14 @@ public class MainActivity extends ScaledActivity {
                 catalog == null ? "Загружаем плейлист…" : "Обновляем плейлист…",
                 14, MINT, 500), MATCH, WRAP);
         else {
-            playlist.addView(action(savedSource == null ? "Добавить ссылку" : "Изменить подписку", "link", true, this::showPlaylistDialog), MATCH, dp(this, 47));
+            playlist.addView(action("Добавить ссылку", "link", true, this::showPlaylistDialog), MATCH, dp(this, 47));
             gap(playlist, 8);
             playlist.addView(action("Импортировать файл", "file", false, this::chooseFile), MATCH, dp(this, 45));
             gap(playlist, 8);
             if (checkingPublicPlaylist) {
                 playlist.addView(text(this, "Проверяем открытый плейлист и несколько каналов…", 14, MINT, 500), MATCH, WRAP);
             } else {
-                playlist.addView(action("Открытые плейлисты", "live", false, this::showPublicPlaylists), MATCH, dp(this, 45));
+                playlist.addView(action("Выбрать плейлист", "live", false, this::showPlaylists), MATCH, dp(this, 45));
             }
             if (savedSource != null && savedSource.isRemote()) {
                 gap(playlist, 8);
@@ -2192,7 +2199,7 @@ public class MainActivity extends ScaledActivity {
             }
             if (savedSource != null) {
                 gap(playlist, 8);
-                TextView remove = text(this, "Удалить плейлист", 13, RED, 500);
+                TextView remove = text(this, "Отключить плейлист", 13, RED, 500);
                 remove.setGravity(Gravity.CENTER);
                 click(remove, Color.TRANSPARENT, 11, 0, this::confirmRemoval);
                 playlist.addView(remove, MATCH, dp(this, 42));
@@ -2456,14 +2463,50 @@ public class MainActivity extends ScaledActivity {
         return panel;
     }
 
-    private void showPublicPlaylists() {
-        if (catalogWorking || checkingPublicPlaylist) return;
-        PublicPlaylists.Source[] sources = PublicPlaylists.SOURCES;
-        String[] choices = new String[sources.length];
-        for (int i = 0; i < sources.length; i++) choices[i] = sources[i].name;
-        showDialog(dialogBuilder().setTitle("Открытые плейлисты")
-                .setItems(choices, (dialog, index) -> checkPublicPlaylist(sources[index]))
-                .setNegativeButton("Закрыть", null).create());
+    private void showPlaylists() {
+        if (catalogWorking || checkingPublicPlaylist || configurationWorking) return;
+        AlertDialog.Builder builder = dialogBuilder();
+        Context ui = builder.getContext();
+        LinearLayout form = column(ui);
+        padding(form, 20, 10, 20, 12);
+        AlertDialog dialog = builder.setTitle("Плейлисты").setView(scrollForm(form))
+                .setNegativeButton("Закрыть", null).create();
+        form.addView(text(ui, "Мои каналы", 17, WHITE, 700), MATCH, WRAP);
+        gap(form, 8);
+        Map<String, String> personal = store.personalPlaylists();
+        Store.Source current = store.source();
+        for (Map.Entry<String, String> entry : personal.entrySet()) {
+            String address = entry.getKey();
+            boolean active = current != null && current.address.equals(address);
+            addPlaylistChoice(form, entry.getValue() + (active ? " · подключён" : ""), () -> {
+                dialog.dismiss();
+                if (!active || catalog == null) fetchPlaylist(address, false);
+            });
+        }
+        addPlaylistChoice(form, "Добавить ссылку", () -> {
+            dialog.dismiss();
+            showPlaylistDialog();
+        });
+        gap(form, 16);
+        form.addView(text(ui, "Бесплатные каналы, найденные в интернете", 17, WHITE, 700), MATCH, WRAP);
+        gap(form, 8);
+        for (PublicPlaylists.Source source : PublicPlaylists.SOURCES) {
+            addPlaylistChoice(form, source.name, () -> {
+                dialog.dismiss();
+                checkPublicPlaylist(source);
+            });
+        }
+        showDialog(dialog);
+    }
+
+    private void addPlaylistChoice(LinearLayout form, String label, Runnable action) {
+        TextView item = text(form.getContext(), label, 15, WHITE, 500);
+        item.setGravity(Gravity.CENTER_VERTICAL);
+        item.setMinHeight(dp(form.getContext(), 48));
+        padding(item, 10, 8, 10, 8);
+        click(item, NAV, 10, 0, action);
+        form.addView(item, MATCH, WRAP);
+        gap(form, 5);
     }
 
     private void checkPublicPlaylist(PublicPlaylists.Source source) {
@@ -2532,10 +2575,16 @@ public class MainActivity extends ScaledActivity {
         TextView help = text(ui, guideLink ? "Вставьте адрес файла XMLTV или XMLTV.GZ." : "Вставьте ссылку на ваш плейлист M3U или M3U8.", 14, SECONDARY, 400);
         form.addView(help, MATCH, WRAP);
         gap(form, 13);
+        EditText name = guideLink ? null : field(ui, "Название плейлиста");
+        if (name != null) {
+            name.setImeOptions(EditorInfo.IME_ACTION_NEXT | EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING);
+            form.addView(name, MATCH, dp(ui, 51));
+            gap(form, 8);
+        }
         EditText url = field(ui, "https://");
         url.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
         url.setImeOptions(EditorInfo.IME_ACTION_DONE | EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING);
-        String previous = guideLink ? store.manualGuide() : savedSource == null ? "" : savedSource.address;
+        String previous = guideLink ? store.manualGuide() : "";
         url.setText(previous);
         url.setSelectAllOnFocus(true);
         form.addView(url, MATCH, dp(ui, 51));
@@ -2558,7 +2607,7 @@ public class MainActivity extends ScaledActivity {
                 if (guideLink) updateManualGuide(address);
                 else {
                     selectTab(SOURCES);
-                    fetchPlaylist(address, false);
+                    fetchPlaylist(address, false, name.getText().toString().trim());
                 }
             };
             positive.setOnClickListener(v -> submit.run());
@@ -2579,7 +2628,7 @@ public class MainActivity extends ScaledActivity {
     private void exportConfiguration() {
         if (configurationWorking || catalogWorking) return;
         showDialog(dialogBuilder().setTitle("Сохранить конфигурацию")
-                .setMessage("Архив содержит настройки, плейлист с адресом подписки и токен TMDB, если он подключён. Храните архив в личной папке.")
+                .setMessage("Архив содержит настройки, текущий плейлист, ссылки и названия из «Моих каналов» и токен TMDB, если он подключён. Храните архив в личной папке.")
                 .setNegativeButton("Отмена", null)
                 .setPositiveButton("Выбрать папку", (dialog, button) -> {
                     Intent picker = new Intent(Intent.ACTION_CREATE_DOCUMENT).setType("application/zip")
@@ -2595,7 +2644,7 @@ public class MainActivity extends ScaledActivity {
     private void chooseConfiguration() {
         if (configurationWorking || catalogWorking) return;
         showDialog(dialogBuilder().setTitle("Восстановить конфигурацию")
-                .setMessage("Настройки будут заменены данными из архива. Если в архиве есть плейлист, он заменит текущий.")
+                .setMessage("Настройки и сохранённый список «Мои каналы» будут восстановлены из архива. Если в архиве есть плейлист, он заменит текущий.")
                 .setNegativeButton("Отмена", null)
                 .setPositiveButton("Выбрать файл", (dialog, button) -> pickDocument(IMPORT_CONFIGURATION, "*/*")).create());
     }
@@ -2685,9 +2734,9 @@ public class MainActivity extends ScaledActivity {
     }
 
     private void confirmRemoval() {
-        showDialog(dialogBuilder().setTitle("Удалить плейлист?")
-                .setMessage("Список каналов, фильмов и сериалов будет удалён с этого устройства.")
-                .setNegativeButton("Отмена", null).setPositiveButton("Удалить", (dialog, button) -> removePlaylist()).create());
+        showDialog(dialogBuilder().setTitle("Отключить плейлист?")
+                .setMessage("Приложение отключит текущий плейлист. Сохранённые ссылки останутся в «Моих каналах».")
+                .setNegativeButton("Отмена", null).setPositiveButton("Отключить", (dialog, button) -> removePlaylist()).create());
     }
 
     private void removePlaylist() {
