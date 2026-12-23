@@ -11,7 +11,6 @@ import android.util.AtomicFile;
 
 import java.io.BufferedReader;
 import java.io.File;
-import java.io.FileNotFoundException;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStreamReader;
@@ -33,21 +32,7 @@ final class Diagnostics {
     private static final ArrayDeque<String> pending = new ArrayDeque<>();
     private static final ScheduledExecutorService worker = Executors.newSingleThreadScheduledExecutor();
     private static boolean scheduled;
-    private static boolean downloadScheduled;
-    private static String sessionName = reportName();
-    private static Uri sessionDownload;
-    private static File sessionFile;
-
     private Diagnostics() { }
-
-    static void beginSession() {
-        String name = reportName();
-        worker.execute(() -> {
-            sessionName = name;
-            sessionDownload = null;
-            sessionFile = null;
-        });
-    }
 
     // Callers supply event types, counters, durations and exception classes only.
     static synchronized void log(Context context, String event, String details) {
@@ -59,14 +44,6 @@ final class Diagnostics {
             synchronized (Diagnostics.class) { scheduled = false; }
             try {
                 flush(privateFile(app));
-                if (!downloadScheduled) {
-                    downloadScheduled = true;
-                    worker.schedule(() -> {
-                        downloadScheduled = false;
-                        try { copyToDownloads(app); }
-                        catch (IOException | SecurityException ignored) { }
-                    }, 3, TimeUnit.SECONDS);
-                }
             } catch (IOException ignored) { }
         }, 500, TimeUnit.MILLISECONDS);
     }
@@ -93,13 +70,9 @@ final class Diagnostics {
     }
 
     private static void copyToDownloads(Context app) throws IOException {
-        String name = sessionName;
+        String name = reportName();
         byte[] report = privateFile(app).readFully();
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
-            if (sessionFile != null && sessionFile.isFile()) {
-                writeLegacyReport(sessionFile, report);
-                return;
-            }
             File downloads = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
             if (!downloads.isDirectory() && !downloads.mkdirs() && !downloads.isDirectory()) {
                 throw new IOException("Downloads unavailable");
@@ -110,7 +83,6 @@ final class Diagnostics {
             }
             try {
                 writeLegacyReport(destination, report);
-                sessionFile = destination;
             } catch (IOException | SecurityException error) {
                 destination.delete();
                 throw error;
@@ -118,14 +90,6 @@ final class Diagnostics {
             return;
         }
         ContentResolver resolver = app.getContentResolver();
-        if (sessionDownload != null) {
-            try {
-                writeReport(resolver, sessionDownload, report);
-                return;
-            } catch (FileNotFoundException | SecurityException ignored) {
-                sessionDownload = null;
-            }
-        }
         ContentValues values = new ContentValues();
         values.put(MediaStore.Downloads.DISPLAY_NAME, name);
         values.put(MediaStore.Downloads.MIME_TYPE, "text/plain");
@@ -138,7 +102,6 @@ final class Diagnostics {
             values.clear();
             values.put(MediaStore.Downloads.IS_PENDING, 0);
             if (resolver.update(destination, values, null, null) == 0) throw new IOException("Cannot publish report");
-            sessionDownload = destination;
         } catch (IOException | SecurityException error) {
             resolver.delete(destination, null, null);
             throw error;

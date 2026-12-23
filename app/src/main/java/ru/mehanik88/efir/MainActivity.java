@@ -112,7 +112,7 @@ public class MainActivity extends ScaledActivity {
     private boolean metadataRefreshQueued;
     private boolean tmdbImporting;
     private static final int EXPORT_CONFIGURATION = 43, IMPORT_CONFIGURATION = 44;
-    private boolean configurationWorking;
+    private boolean configurationWorking, pendingDiagnosticsPermission;
     private boolean checkingPublicPlaylist;
     private final int liveTabId = View.generateViewId();
     private long lastRemoteInput;
@@ -214,13 +214,13 @@ public class MainActivity extends ScaledActivity {
         if (retained instanceof AppUpdates.Download) appDownload = (AppUpdates.Download) retained;
         if (state != null) {
             showDownloadWhenVisible = state.getBoolean("show_update_download");
+            pendingDiagnosticsPermission = state.getBoolean("pending_diagnostics_permission");
             String name = state.getString("pending_update_apk", "");
             if (name.matches("Efir-[0-9.]+[.]apk")) pendingInstall = new File(new File(getCacheDir(), "updates"), name);
         }
         checkedAppUpdate = appDownload != null || pendingInstall != null;
         television = getPackageManager().hasSystemFeature(PackageManager.FEATURE_LEANBACK);
         if (!playbackMenu()) {
-            if (state == null) Diagnostics.beginSession();
             Diagnostics.log(this, "app_start", "version=" + appVersion() + " android_api=" + Build.VERSION.SDK_INT
                     + " device_dpi=" + getBaseContext().getResources().getDisplayMetrics().densityDpi
                     + " ui_dpi=" + getResources().getDisplayMetrics().densityDpi);
@@ -336,11 +336,6 @@ public class MainActivity extends ScaledActivity {
         renderNav();
         if (savedSource != null && !syncCatalog()) restoreCatalog(savedSource);
         handler.postDelayed(airingTicker, DISPLAY_REFRESH);
-        if (!playbackMenu() && state == null && !canWriteDownloads()
-                && !getPreferences(MODE_PRIVATE).getBoolean("downloads_permission_requested", false)) {
-            getPreferences(MODE_PRIVATE).edit().putBoolean("downloads_permission_requested", true).apply();
-            askDownloadsPermission();
-        }
         render(false);
         if ((television || remoteLayout) && !searching) nav.post(() -> {
             if (playbackMenu() && liveBrowser.view().isShown()) {
@@ -472,6 +467,7 @@ public class MainActivity extends ScaledActivity {
         state.putString("liveGroup", liveGroup);
         state.putString("liveChannel", liveChannel);
         state.putBoolean("show_update_download", showDownloadWhenVisible);
+        state.putBoolean("pending_diagnostics_permission", pendingDiagnosticsPermission);
         if (pendingInstall != null) state.putString("pending_update_apk", pendingInstall.getName());
         super.onSaveInstanceState(state);
     }
@@ -2406,18 +2402,19 @@ public class MainActivity extends ScaledActivity {
                 || checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED;
     }
 
-    private void askDownloadsPermission() {
-        requestPermissions(new String[]{Manifest.permission.WRITE_EXTERNAL_STORAGE}, DIAGNOSTICS_PERMISSION);
-    }
-
     private void saveDiagnosticsFile() {
-        if (!canWriteDownloads()) askDownloadsPermission();
-        else writeDiagnosticsFile(true);
+        if (pendingDiagnosticsPermission) return;
+        if (canWriteDownloads()) {
+            writeDiagnosticsFile();
+        } else {
+            pendingDiagnosticsPermission = true;
+            requestPermissions(new String[]{Manifest.permission.WRITE_EXTERNAL_STORAGE}, DIAGNOSTICS_PERMISSION);
+        }
     }
 
-    private void writeDiagnosticsFile(boolean notify) {
+    private void writeDiagnosticsFile() {
         Diagnostics.exportToDownloads(this, success -> runOnUiThread(() -> {
-            if (!isDestroyed() && (notify || !success)) {
+            if (!isDestroyed()) {
                 Toast.makeText(this, success ? "Журнал сохранён в «Загрузки»" : "Не удалось записать журнал в «Загрузки»",
                         Toast.LENGTH_SHORT).show();
             }
@@ -2426,10 +2423,14 @@ public class MainActivity extends ScaledActivity {
 
     @Override public void onRequestPermissionsResult(int code, String[] permissions, int[] results) {
         super.onRequestPermissionsResult(code, permissions, results);
-        if (code != DIAGNOSTICS_PERMISSION) return;
-        if (canWriteDownloads()) writeDiagnosticsFile(false);
-        else Toast.makeText(this, "Для записи в «Загрузки» разрешите доступ к файлам в настройках приложения.",
-                Toast.LENGTH_LONG).show();
+        if (code != DIAGNOSTICS_PERMISSION || !pendingDiagnosticsPermission) return;
+        pendingDiagnosticsPermission = false;
+        if (results.length == 1 && results[0] == PackageManager.PERMISSION_GRANTED && canWriteDownloads()) {
+            writeDiagnosticsFile();
+        } else {
+            Toast.makeText(this, "Для записи в «Загрузки» разрешите доступ к файлам в настройках приложения.",
+                    Toast.LENGTH_LONG).show();
+        }
     }
 
     private void showGuideRefresh() {
