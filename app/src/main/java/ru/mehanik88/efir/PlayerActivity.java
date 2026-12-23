@@ -585,7 +585,7 @@ public final class PlayerActivity extends ScaledActivity {
     }
 
     private void openFloatingPlayer() {
-        FloatingPlayer window = new FloatingPlayer(this, player, () -> {
+        FloatingPlayer window = new FloatingPlayer(this, player, store.playbackTransparency(), () -> {
             Intent restore = new Intent(this, PlayerActivity.class).addFlags(Intent.FLAG_ACTIVITY_REORDER_TO_FRONT);
             startActivity(restore);
         }, () -> {

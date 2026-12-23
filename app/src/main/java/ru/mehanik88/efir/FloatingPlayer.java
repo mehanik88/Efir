@@ -27,26 +27,28 @@ import static ru.mehanik88.efir.Ui.*;
 
 @OptIn(markerClass = UnstableApi.class)
 final class FloatingPlayer {
+    private static final long CONTROLS_TIMEOUT_MS = 5_000L;
     private static FloatingPlayer active;
 
     private final WindowManager manager;
     private final WindowManager.LayoutParams window;
-    private final FrameLayout frame;
+    private final FrameLayout frame, controls;
     private final PlayerView video;
     private final Player player;
     private final View toggle, playIcon, pauseIcon;
-    private final int button, margin;
-    private final Runnable dismiss;
+    private final int button, margin, controlsBackgroundAlpha;
+    private final Runnable dismiss, hideControls;
     private int availableWidth, availableHeight;
     private int preferredWidth;
     private double ratio;
     private boolean shown;
 
-    FloatingPlayer(Context context, Player player, Runnable expand, Runnable dismiss) {
+    FloatingPlayer(Context context, Player player, int transparency, Runnable expand, Runnable dismiss) {
         this.player = player;
         this.dismiss = dismiss;
         button = dp(context, 44);
         margin = dp(context, 6);
+        controlsBackgroundAlpha = Math.round(255 * (100 - transparency) / 100f);
         manager = context.getSystemService(WindowManager.class);
         window = new WindowManager.LayoutParams(0, 0, WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
                 WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE | WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON,
@@ -54,6 +56,14 @@ final class FloatingPlayer {
         window.gravity = Gravity.TOP | Gravity.LEFT;
         window.setTitle("Эфир · мини-плеер");
         frame = new FrameLayout(context) {
+            @Override public boolean dispatchTouchEvent(MotionEvent event) {
+                int action = event.getActionMasked();
+                if (action == MotionEvent.ACTION_DOWN) removeCallbacks(hideControls);
+                boolean handled = super.dispatchTouchEvent(event);
+                if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) scheduleControlsHide();
+                return handled;
+            }
+
             @Override protected void onConfigurationChanged(Configuration configuration) {
                 super.onConfigurationChanged(configuration);
                 post(FloatingPlayer.this::updateBounds);
@@ -67,8 +77,13 @@ final class FloatingPlayer {
         video.setArtworkDisplayMode(PlayerView.ARTWORK_DISPLAY_MODE_OFF);
         if (video.getSubtitleView() != null) video.getSubtitleView().setVisibility(View.GONE);
         frame.addView(video, MATCH, MATCH);
+        video.setContentDescription("Показать кнопки мини-плеера");
+        video.setOnClickListener(v -> showControls());
         video.setOnTouchListener(new Drag(false, context));
 
+        controls = new FrameLayout(context);
+        hideControls = () -> controls.setVisibility(View.INVISIBLE);
+        frame.addView(controls, MATCH, MATCH);
         FrameLayout playback = new FrameLayout(context);
         playIcon = new Ui.Icon(context, "play", WHITE, 22);
         pauseIcon = new Ui.Icon(context, "pause", WHITE, 22);
@@ -76,16 +91,16 @@ final class FloatingPlayer {
         playback.addView(pauseIcon, MATCH, MATCH);
         toggle = playback;
         toggle.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_YES);
-        click(toggle, NAV, 12, 0, () -> {
+        bindControl(toggle, () -> {
             if (player.getPlayWhenReady()) player.pause();
             else player.play();
         });
-        frame.addView(toggle, control(Gravity.TOP | Gravity.LEFT));
-        frame.addView(button(context, "expand", "Вернуться в плеер", expand), control(Gravity.BOTTOM | Gravity.LEFT));
-        frame.addView(button(context, "close", "Закрыть мини-плеер", dismiss), control(Gravity.TOP | Gravity.RIGHT));
+        controls.addView(toggle, control(Gravity.TOP | Gravity.LEFT));
+        controls.addView(button(context, "expand", "Вернуться в плеер", expand), control(Gravity.BOTTOM | Gravity.LEFT));
+        controls.addView(button(context, "close", "Закрыть мини-плеер", dismiss), control(Gravity.TOP | Gravity.RIGHT));
         View resize = button(context, "resize", "Изменить размер мини-плеера", this::changeSize);
         resize.setOnTouchListener(new Drag(true, context));
-        frame.addView(resize, control(Gravity.BOTTOM | Gravity.RIGHT));
+        controls.addView(resize, control(Gravity.BOTTOM | Gravity.RIGHT));
         updatePlayback();
     }
 
@@ -99,8 +114,28 @@ final class FloatingPlayer {
         View view = new Ui.Icon(context, icon, WHITE, 22);
         view.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_YES);
         view.setContentDescription(label);
-        click(view, NAV, 12, 0, action);
+        bindControl(view, action);
         return view;
+    }
+
+    private void bindControl(View view, Runnable action) {
+        click(view, NAV, 12, 0, () -> {
+            action.run();
+            scheduleControlsHide();
+        });
+        view.getBackground().mutate().setAlpha(controlsBackgroundAlpha);
+    }
+
+    private void showControls() {
+        controls.setVisibility(View.VISIBLE);
+        scheduleControlsHide();
+    }
+
+    private void scheduleControlsHide() {
+        frame.removeCallbacks(hideControls);
+        if (shown && controls.getVisibility() == View.VISIBLE) {
+            frame.postDelayed(hideControls, CONTROLS_TIMEOUT_MS);
+        }
     }
 
     static void dismissActive() {
@@ -117,9 +152,11 @@ final class FloatingPlayer {
         shown = true;
         active = this;
         PlayerView.switchTargetView(player, regularVideo, video);
+        showControls();
     }
 
     void close(PlayerView restore) {
+        frame.removeCallbacks(hideControls);
         if (active == this) active = null;
         PlayerView.switchTargetView(player, video, restore);
         if (shown) {
@@ -229,7 +266,7 @@ final class FloatingPlayer {
                     }
                     return true;
                 case MotionEvent.ACTION_UP:
-                    if (resize && !moved) view.performClick();
+                    if (!moved) view.performClick();
                     return true;
                 default:
                     return true;
