@@ -55,6 +55,7 @@ import static ru.mehanik88.efir.Ui.*;
 public final class PlayerActivity extends ScaledActivity {
     private static final int PLAYBACK_MENU = 40;
     private static final int FLOATING_PERMISSION = 41;
+    static final String FLOATING_TRIED_HLS = "floating_tried_hls";
     private static final String[] SCALE_NAMES = {"По размеру экрана", "Заполнить с обрезкой", "Растянуть"};
     private static final int[] SCALE_MODES = {AspectRatioFrameLayout.RESIZE_MODE_FIT,
             AspectRatioFrameLayout.RESIZE_MODE_ZOOM, AspectRatioFrameLayout.RESIZE_MODE_FILL};
@@ -75,8 +76,9 @@ public final class PlayerActivity extends ScaledActivity {
     private Player.Listener playerListener;
     private PipSession pipSession;
     private FrameLayout root;
-    private LinearLayout header, footer, errorPanel, fullControls;
-    private TextView errorText, title, fullTitle, footerDescription, fullDescription;
+    private LinearLayout header, footer, fullControls;
+    private PlaybackErrorPanel errorPanel;
+    private TextView title, fullTitle, footerDescription, fullDescription;
     private Playlist.Entry tunedChannel;
     private final Runnable programmeTicker = new Runnable() {
         @Override public void run() {
@@ -134,7 +136,7 @@ public final class PlayerActivity extends ScaledActivity {
             forcedLandscape = state.getBoolean("forcedLandscape");
             compactLandscape = state.getBoolean("compactLandscape");
         } else {
-            triedHls = getIntent().getBooleanExtra("floating_tried_hls", false);
+            triedHls = getIntent().getBooleanExtra(FLOATING_TRIED_HLS, false);
         }
         if (triedHls) mimeType = MimeTypes.APPLICATION_M3U8;
         fullScreen = forcedLandscape || (landscape(getResources().getConfiguration()) && !compactLandscape);
@@ -257,19 +259,7 @@ public final class PlayerActivity extends ScaledActivity {
         stage.addView(fullControls, new FrameLayout.LayoutParams(MATCH, WRAP, Gravity.TOP));
         if (live) addChannelBanner(stage);
         surface.setControllerVisibilityListener((PlayerView.ControllerVisibilityListener) visibility -> updateOverlay());
-        errorPanel = column(this);
-        errorPanel.setGravity(Gravity.CENTER_HORIZONTAL);
-        errorPanel.setBackground(background(this, PANEL, 18, BORDER));
-        padding(errorPanel, 16, 17, 16, 17);
-        errorText = text(this, "", 15, WHITE, 500);
-        errorText.setGravity(Gravity.CENTER);
-        errorPanel.addView(errorText, MATCH, WRAP);
-        gap(errorPanel, 12);
-        TextView retry = text(this, "Повторить", 14, DARK_MINT, 700);
-        retry.setGravity(Gravity.CENTER);
-        padding(retry, 14, 10, 14, 10);
-        click(retry, MINT, 11, 0, this::retry);
-        errorPanel.addView(retry, WRAP, dp(this, 44));
+        errorPanel = new PlaybackErrorPanel(this, false, this::retry);
         FrameLayout.LayoutParams errorParams = new FrameLayout.LayoutParams(MATCH, WRAP, Gravity.CENTER);
         errorParams.setMargins(dp(this, 22), 0, dp(this, 22), 0);
         stage.addView(errorPanel, errorParams);
@@ -397,7 +387,7 @@ public final class PlayerActivity extends ScaledActivity {
             }
 
             @Override public void onPlayerError(PlaybackException error) {
-                if (mimeType == null && !triedHls && error.errorCode == PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED) {
+                if (shouldRetryAsHls(mimeType, triedHls, error)) {
                     triedHls = true;
                     mimeType = MimeTypes.APPLICATION_M3U8;
                     prepare();
@@ -416,22 +406,27 @@ public final class PlayerActivity extends ScaledActivity {
         }
     }
 
+    static boolean shouldRetryAsHls(String mimeType, boolean triedHls, PlaybackException error) {
+        return mimeType == null && !triedHls && error.errorCode == PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED;
+    }
+
     private void showPlaybackError(PlaybackException error) {
-        errorText.setText(error.errorCode == PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS
-                ? "Сервер отклонил запрос на воспроизведение."
-                : "Не удалось воспроизвести поток. Проверьте соединение и попробуйте снова.");
-        errorPanel.setVisibility(pipVideoOnly ? View.GONE : View.VISIBLE);
+        errorPanel.showError(error);
+        if (pipVideoOnly) errorPanel.setVisibility(View.GONE);
     }
 
     private void prepare() {
         if (player == null) return;
         MediaItem item = new MediaItem.Builder().setUri(address).setMimeType(mimeType).build();
-        String agent = extra("agent");
+        prepareStream(player, item, extra("agent"), extra("referer"), live, position, playWhenReady);
+    }
+
+    static void prepareStream(ExoPlayer player, MediaItem item, String agent, String referer,
+                              boolean live, long position, boolean playWhenReady) {
         DefaultHttpDataSource.Factory http = new DefaultHttpDataSource.Factory()
                 .setUserAgent(agent.isEmpty() ? Network.AGENT : agent)
                 .setAllowCrossProtocolRedirects(true)
                 .setConnectTimeoutMs(10_000).setReadTimeoutMs(12_000);
-        String referer = extra("referer");
         if (!referer.isEmpty()) http.setDefaultRequestProperties(Collections.singletonMap("Referer", referer));
         player.setMediaSource(new DefaultMediaSourceFactory(http).createMediaSource(item));
         if (!live && position > 0) player.seekTo(position);
@@ -585,7 +580,7 @@ public final class PlayerActivity extends ScaledActivity {
 
     private void openFloatingPlayer() {
         Intent restore = new Intent(this, PlayerActivity.class).putExtras(getIntent())
-                .putExtra("floating_tried_hls", triedHls)
+                .putExtra(FLOATING_TRIED_HLS, triedHls)
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
         FloatingPlayer window = null;
         try {

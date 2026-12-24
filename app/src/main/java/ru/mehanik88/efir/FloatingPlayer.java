@@ -23,6 +23,9 @@ import android.widget.FrameLayout;
 import android.widget.Toast;
 
 import androidx.annotation.OptIn;
+import androidx.media3.common.MediaItem;
+import androidx.media3.common.MimeTypes;
+import androidx.media3.common.PlaybackException;
 import androidx.media3.common.Player;
 import androidx.media3.common.VideoSize;
 import androidx.media3.common.util.UnstableApi;
@@ -43,6 +46,7 @@ final class FloatingPlayer {
     private final WindowManager.LayoutParams window;
     private final FrameLayout frame, controls;
     private final PlayerView video;
+    private final PlaybackErrorPanel errorPanel;
     private final ExoPlayer player;
     private final long id = ++nextId;
     private final Intent restore;
@@ -50,6 +54,15 @@ final class FloatingPlayer {
     private final Player.Listener listener = new Player.Listener() {
         @Override public void onEvents(Player changed, Player.Events events) { updatePlayback(); }
         @Override public void onVideoSizeChanged(VideoSize size) { updateAspect(size); }
+        @Override public void onPlayerError(PlaybackException error) {
+            MediaItem item = player.getCurrentMediaItem();
+            boolean triedHls = restore.getBooleanExtra(PlayerActivity.FLOATING_TRIED_HLS, false);
+            if (item != null && item.localConfiguration != null
+                    && PlayerActivity.shouldRetryAsHls(item.localConfiguration.mimeType, triedHls, error)) {
+                restore.putExtra(PlayerActivity.FLOATING_TRIED_HLS, true);
+                prepare(item.buildUpon().setMimeType(MimeTypes.APPLICATION_M3U8).build(), player.getPlayWhenReady());
+            }
+        }
     };
     private final View toggle, playIcon, pauseIcon;
     private final int button, margin, controlsBackgroundAlpha;
@@ -111,6 +124,10 @@ final class FloatingPlayer {
         controls = new FrameLayout(context);
         hideControls = () -> controls.setVisibility(View.INVISIBLE);
         frame.addView(controls, MATCH, MATCH);
+        errorPanel = new PlaybackErrorPanel(context, true, this::retry);
+        FrameLayout.LayoutParams errorPosition = new FrameLayout.LayoutParams(MATCH, WRAP, Gravity.CENTER);
+        errorPosition.setMargins(margin, 0, margin, 0);
+        frame.addView(errorPanel, errorPosition);
         FrameLayout playback = new FrameLayout(context);
         playIcon = new Ui.Icon(context, "play", WHITE, 22);
         pauseIcon = new Ui.Icon(context, "pause", WHITE, 22);
@@ -229,7 +246,25 @@ final class FloatingPlayer {
         manager.removeViewImmediate(frame);
     }
 
+    private void retry() {
+        MediaItem item = player.getCurrentMediaItem();
+        if (item == null) return;
+        prepare(item, true);
+    }
+
+    private void prepare(MediaItem item, boolean playWhenReady) {
+        boolean live = restore.getBooleanExtra("live", false);
+        long position = live ? 0 : player.getCurrentPosition();
+        String agent = restore.getStringExtra("agent");
+        String referer = restore.getStringExtra("referer");
+        errorPanel.setVisibility(View.GONE);
+        PlayerActivity.prepareStream(player, item, agent == null ? "" : agent,
+                referer == null ? "" : referer, live, position, playWhenReady);
+    }
+
     private void updatePlayback() {
+        if (player.getPlayerError() == null) errorPanel.setVisibility(View.GONE);
+        else if (errorPanel.getVisibility() != View.VISIBLE) errorPanel.showError(player.getPlayerError());
         boolean playing = player.getPlayWhenReady();
         playIcon.setVisibility(playing ? View.GONE : View.VISIBLE);
         pauseIcon.setVisibility(playing ? View.VISIBLE : View.GONE);

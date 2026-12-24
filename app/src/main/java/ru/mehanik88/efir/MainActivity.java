@@ -169,6 +169,8 @@ public class MainActivity extends ScaledActivity {
     private final List<Runnable> pendingWatchDiffs = new ArrayList<>();
     private boolean watchRefreshPending;
     private List<GuideItem> guideItems;
+    private LinearLayout watchResults;
+    private boolean watchHeaderHasPlaylistVideos;
     private EditText searchField;
     private long nextProgressLog;
 
@@ -475,6 +477,7 @@ public class MainActivity extends ScaledActivity {
     @Override public void onConfigurationChanged(Configuration configuration) {
         super.onConfigurationChanged(configuration);
         arrange(configuration);
+        watchResults = null;
         renderNav();
         render(true);
     }
@@ -833,7 +836,10 @@ public class MainActivity extends ScaledActivity {
         content = cards ? guideHeader : scrollContent;
         View previous = content.findFocus();
         Object focusTag = previous != null && !previous.isInTouchMode() ? previous.getTag() : null;
-        content.removeAllViews();
+        boolean keepWatchControls = preservePosition && television && cards && tab == WATCH
+                && watchResults != null && watchResults.getParent() == guideHeader
+                && watchHeaderHasPlaylistVideos == (!movies.isEmpty() || !series.isEmpty());
+        if (!keepWatchControls) content.removeAllViews();
         boolean changedAdapter = false;
         if (cards) {
             RecyclerView.Adapter<?> adapter = tab == LIVE ? liveCards : guideCards;
@@ -843,7 +849,7 @@ public class MainActivity extends ScaledActivity {
             guideItems.add(GuideItem.HEADER);
         }
         switch (tab) {
-            case WATCH: renderWatch(preservePosition); break;
+            case WATCH: renderWatch(preservePosition, keepWatchControls); break;
             case LIVE: renderLive(); break;
             default: renderSources();
         }
@@ -865,8 +871,9 @@ public class MainActivity extends ScaledActivity {
             if (!cards) scroll.scrollTo(0, position);
             if (focusTag == null) return;
             View next = rendered.findViewWithTag(focusTag);
-            if (next != null) next.requestFocus();
-            else if (getCurrentFocus() == null) {
+            if (next != null) {
+                if (!next.isFocused()) next.requestFocus();
+            } else if (getCurrentFocus() == null) {
                 View activeTab = nav.findViewWithTag("tab-" + tab);
                 if (activeTab != null) activeTab.requestFocus();
             }
@@ -883,7 +890,12 @@ public class MainActivity extends ScaledActivity {
         gap(content, compact ? 12 : 21);
     }
 
-    private void renderWatch(boolean preservePosition) {
+    private void renderWatch(boolean preservePosition, boolean keepControls) {
+        if (keepControls) {
+            renderWatchResults(preservePosition);
+            return;
+        }
+        watchResults = null;
         String description = playlistMode ? "Фильмы и сериалы из плейлиста" : "Фильмы и сериалы, которые сейчас идут по каналам";
         if (inlineWatchControls && !playlistMode) description = timeOrder.label + " · " + ratingName(ratingSource);
         title("Что посмотреть", description);
@@ -916,9 +928,32 @@ public class MainActivity extends ScaledActivity {
             content.addView(filters, MATCH, WRAP);
             gap(content, 13);
         }
-        String term = Playlist.searchKey(query);
-        if (playlistMode) renderWatchItems(term);
-        else renderAiring(term, preservePosition);
+        if (!inlineWatchControls && !playlistMode) {
+            LinearLayout sorting = row(this);
+            sorting.addView(sortButton(false), new LinearLayout.LayoutParams(0, dp(this, 50), 1));
+            gap(sorting, 8);
+            sorting.addView(sortButton(true), new LinearLayout.LayoutParams(0, dp(this, 50), 1));
+            content.addView(sorting, MATCH, WRAP);
+            gap(content, 12);
+        }
+        if (playlistMode) {
+            renderWatchItems(Playlist.searchKey(query));
+        } else if (television) {
+            watchHeaderHasPlaylistVideos = hasPlaylistVideos;
+            watchResults = column(this);
+            content.addView(watchResults, MATCH, WRAP);
+            renderWatchResults(preservePosition);
+        } else {
+            renderAiring(Playlist.searchKey(query), preservePosition);
+        }
+    }
+
+    private void renderWatchResults(boolean preservePosition) {
+        LinearLayout header = content;
+        content = watchResults;
+        content.removeAllViews();
+        renderAiring(Playlist.searchKey(query), preservePosition);
+        content = header;
     }
 
     private void renderWatchModes() {
@@ -996,14 +1031,6 @@ public class MainActivity extends ScaledActivity {
                     && openBroadcast.programme.start == entry.programme.start) details = enriched;
         }
         matches.sort(Airing.order(timeOrder, ratingSource, now));
-        if (!inlineWatchControls) {
-            LinearLayout sorting = row(this);
-            sorting.addView(sortButton(false), new LinearLayout.LayoutParams(0, dp(this, 50), 1));
-            gap(sorting, 8);
-            sorting.addView(sortButton(true), new LinearLayout.LayoutParams(0, dp(this, 50), 1));
-            content.addView(sorting, MATCH, WRAP);
-            gap(content, 12);
-        }
         if (matches.isEmpty()) {
             if (guideLoading() && airingEntries.isEmpty()) {
                 empty("guide", "Загружаем программу передач", "Подборка появится, когда найдём расписание каналов.", null, null);
@@ -1229,7 +1256,10 @@ public class MainActivity extends ScaledActivity {
         BroadcastCard(LinearLayout card) {
             super(card);
             summary = row(MainActivity.this);
-            click(summary, Color.TRANSPARENT, 18, 0, () -> showBroadcast(entry));
+            click(summary, Color.TRANSPARENT, 18, 0, () -> {
+                if (television) MainActivity.this.play(entry.channel);
+                else showBroadcast(entry);
+            });
             playOnRemoteConfirm(summary, () -> MainActivity.this.play(entry.channel));
             padding(summary, 10, 10, 5, 10);
             summary.addView(cover.frame, dp(MainActivity.this, 82), dp(MainActivity.this, 82 * 1.47f));
@@ -1262,10 +1292,12 @@ public class MainActivity extends ScaledActivity {
             body.addView(description, descriptionParams);
             summary.addView(body, new LinearLayout.LayoutParams(0, WRAP, 1));
             card.addView(summary, new LinearLayout.LayoutParams(0, WRAP, 1));
-            play = iconButton("play", "", () -> MainActivity.this.play(entry.channel));
-            LinearLayout.LayoutParams actionParams = new LinearLayout.LayoutParams(dp(MainActivity.this, 46), dp(MainActivity.this, 46));
-            actionParams.setMargins(0, 0, dp(MainActivity.this, 8), 0);
-            card.addView(play, actionParams);
+            play = television ? null : iconButton("play", "", () -> MainActivity.this.play(entry.channel));
+            if (play != null) {
+                LinearLayout.LayoutParams actionParams = new LinearLayout.LayoutParams(dp(MainActivity.this, 46), dp(MainActivity.this, 46));
+                actionParams.setMargins(0, 0, dp(MainActivity.this, 8), 0);
+                card.addView(play, actionParams);
+            }
         }
 
         void bind(GuideItem item) {
@@ -1273,8 +1305,10 @@ public class MainActivity extends ScaledActivity {
             Airing.Info info = entry.info;
             summary.setTag("broadcast-" + entry.rowKey());
             summary.setContentDescription(info.name + ". " + entry.channel.title);
-            play.setTag("broadcast-play-" + entry.rowKey());
-            play.setContentDescription("Смотреть эфир. " + entry.channel.title + ". " + info.name);
+            if (play != null) {
+                play.setTag("broadcast-play-" + entry.rowKey());
+                play.setContentDescription("Смотреть эфир. " + entry.channel.title + ". " + info.name);
+            }
             int coverWidth = gridColumns > 1 || narrowContent ? 70 : 82;
             ViewGroup.LayoutParams coverParams = cover.frame.getLayoutParams();
             if (coverParams.width != dp(MainActivity.this, coverWidth)) {
