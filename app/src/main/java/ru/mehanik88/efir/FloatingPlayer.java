@@ -12,6 +12,7 @@ import android.graphics.Rect;
 import android.os.Build;
 import android.view.ContextThemeWrapper;
 import android.view.Gravity;
+import android.view.LayoutInflater;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewConfiguration;
@@ -74,7 +75,8 @@ final class FloatingPlayer {
         margin = dp(context, 6);
         controlsBackgroundAlpha = Math.round(255 * (100 - transparency) / 100f);
         window = new WindowManager.LayoutParams(0, 0, WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE | WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE | WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
+                        | WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED,
                 PixelFormat.OPAQUE);
         window.gravity = Gravity.TOP | Gravity.LEFT;
         window.setTitle("Эфир · мини-плеер");
@@ -93,16 +95,18 @@ final class FloatingPlayer {
             }
         };
         frame.setBackgroundColor(Color.BLACK);
-        video = new PlayerView(context);
+        video = (PlayerView) LayoutInflater.from(context).inflate(R.layout.floating_video, frame, false);
         video.setUseController(false);
         video.setResizeMode(AspectRatioFrameLayout.RESIZE_MODE_FIT);
         video.setShowBuffering(PlayerView.SHOW_BUFFERING_NEVER);
         video.setArtworkDisplayMode(PlayerView.ARTWORK_DISPLAY_MODE_OFF);
         if (video.getSubtitleView() != null) video.getSubtitleView().setVisibility(View.GONE);
         frame.addView(video, MATCH, MATCH);
-        video.setContentDescription("Показать или скрыть кнопки мини-плеера");
-        video.setOnClickListener(v -> toggleControls());
-        video.setOnTouchListener(new Drag(false, context));
+        View videoTouch = new View(context);
+        videoTouch.setContentDescription("Показать или скрыть кнопки мини-плеера");
+        videoTouch.setOnClickListener(v -> toggleControls());
+        videoTouch.setOnTouchListener(new Drag(false, context));
+        frame.addView(videoTouch, MATCH, MATCH);
 
         controls = new FrameLayout(context);
         hideControls = () -> controls.setVisibility(View.INVISIBLE);
@@ -308,7 +312,7 @@ final class FloatingPlayer {
                     top = window.y;
                     width = window.width;
                     moved = false;
-                    // The video receives corner gestures when the resize button is hidden.
+                    // The touch layer handles corner gestures while the resize button is hidden.
                     resizing = resizeButton || (event.getX() >= view.getWidth() - button - margin
                             && event.getY() >= view.getHeight() - button - margin);
                     return true;
