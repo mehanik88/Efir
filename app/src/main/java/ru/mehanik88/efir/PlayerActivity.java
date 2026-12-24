@@ -10,9 +10,6 @@ import android.content.pm.ActivityInfo;
 import android.content.pm.PackageManager;
 import android.graphics.Color;
 import android.graphics.Insets;
-import android.media.MediaMetadata;
-import android.media.session.MediaSession;
-import android.media.session.PlaybackState;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
@@ -75,8 +72,8 @@ public final class PlayerActivity extends ScaledActivity {
     private PlayerView surface;
     private View compactPipButton, fullPipButton;
     private boolean pipVideoOnly, openFloatingWhenReady;
-    private FloatingPlayer floatingPlayer;
-    private MediaSession pipSession;
+    private Player.Listener playerListener;
+    private PipSession pipSession;
     private FrameLayout root;
     private LinearLayout header, footer, errorPanel, fullControls;
     private TextView errorText, title, fullTitle, footerDescription, fullDescription;
@@ -136,8 +133,10 @@ public final class PlayerActivity extends ScaledActivity {
             triedHls = state.getBoolean("triedHls");
             forcedLandscape = state.getBoolean("forcedLandscape");
             compactLandscape = state.getBoolean("compactLandscape");
-            if (triedHls) mimeType = MimeTypes.APPLICATION_M3U8;
+        } else {
+            triedHls = getIntent().getBooleanExtra("floating_tried_hls", false);
         }
+        if (triedHls) mimeType = MimeTypes.APPLICATION_M3U8;
         fullScreen = forcedLandscape || (landscape(getResources().getConfiguration()) && !compactLandscape);
         createUi();
         Ui.updateSystemBars(this);
@@ -364,22 +363,28 @@ public final class PlayerActivity extends ScaledActivity {
     @Override protected void onStart() {
         super.onStart();
         if (surface == null) return;
-        if (floatingPlayer != null) return;
-        FloatingPlayer.dismissActive();
-        player = new ExoPlayer.Builder(this).build();
-        player.setAudioAttributes(new AudioAttributes.Builder().setUsage(C.USAGE_MEDIA).setContentType(C.AUDIO_CONTENT_TYPE_MOVIE).build(), true);
-        player.setHandleAudioBecomingNoisy(true);
-        surface.setPlayer(player);
-        player.addListener(new Player.Listener() {
+        long floatingId = getIntent().getLongExtra(FloatingPlayer.RESTORE_ID, 0);
+        if (floatingId != 0) {
+            player = FloatingPlayer.takeActive(floatingId, surface);
+            getIntent().removeExtra(FloatingPlayer.RESTORE_ID);
+            if (player == null) {
+                finish();
+                return;
+            }
+        } else {
+            FloatingPlayer.dismissActive();
+            player = new ExoPlayer.Builder(getApplicationContext()).build();
+            player.setAudioAttributes(new AudioAttributes.Builder().setUsage(C.USAGE_MEDIA).setContentType(C.AUDIO_CONTENT_TYPE_MOVIE).build(), true);
+            player.setHandleAudioBecomingNoisy(true);
+            surface.setPlayer(player);
+        }
+        playerListener = new Player.Listener() {
             @Override public void onEvents(Player changed, Player.Events events) {
                 updateOverlay();
-                updatePipPlayback();
-                if (floatingPlayer != null) floatingPlayer.updatePlayback();
                 maybeOpenFloatingPlayer();
             }
 
             @Override public void onVideoSizeChanged(VideoSize size) {
-                if (floatingPlayer != null) floatingPlayer.updateAspect(size);
                 if (isInPictureInPictureMode() && size.width > 0) setPictureInPictureParams(pipParams(size));
             }
 
@@ -398,18 +403,24 @@ public final class PlayerActivity extends ScaledActivity {
                     prepare();
                     return;
                 }
-                errorText.setText(error.errorCode == PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS
-                        ? "Сервер отклонил запрос на воспроизведение."
-                        : "Не удалось воспроизвести поток. Проверьте соединение и попробуйте снова.");
-                errorPanel.setVisibility(pipVideoOnly ? View.GONE : View.VISIBLE);
+                showPlaybackError(error);
             }
-        });
-        prepare();
+        };
+        player.addListener(playerListener);
+        if (floatingId == 0) prepare();
+        else if (player.getPlayerError() != null) showPlaybackError(player.getPlayerError());
         if (pipVideoOnly) startPipSession();
         if (live) {
             programmeTicker.run();
             showChannelBanner();
         }
+    }
+
+    private void showPlaybackError(PlaybackException error) {
+        errorText.setText(error.errorCode == PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS
+                ? "Сервер отклонил запрос на воспроизведение."
+                : "Не удалось воспроизвести поток. Проверьте соединение и попробуйте снова.");
+        errorPanel.setVisibility(pipVideoOnly ? View.GONE : View.VISIBLE);
     }
 
     private void prepare() {
@@ -443,10 +454,8 @@ public final class PlayerActivity extends ScaledActivity {
             root.removeCallbacks(hideChannelBanner);
         }
         bannerRequested = false;
-        if (floatingPlayer == null) {
-            releasePipSession();
-            releasePlayer();
-        }
+        releasePipSession();
+        releasePlayer();
         super.onStop();
     }
 
@@ -455,6 +464,8 @@ public final class PlayerActivity extends ScaledActivity {
             Diagnostics.log(this, "player_stop", "menu_open=" + menuOpen);
             position = player.getCurrentPosition();
             playWhenReady = player.getPlayWhenReady();
+            player.removeListener(playerListener);
+            playerListener = null;
             surface.setPlayer(null);
             player.release();
             player = null;
@@ -517,7 +528,7 @@ public final class PlayerActivity extends ScaledActivity {
     }
 
     private boolean canEnterPip() {
-        return !pipVideoOnly && floatingPlayer == null && !menuOpen && player != null && player.getPlaybackState() == Player.STATE_READY
+        return !pipVideoOnly && !menuOpen && player != null && player.getPlaybackState() == Player.STATE_READY
                 && player.getVideoSize().width > 0 && player.getVideoSize().height > 0;
     }
 
@@ -560,18 +571,6 @@ public final class PlayerActivity extends ScaledActivity {
         }
     }
 
-    @Override protected void onResume() {
-        super.onResume();
-        if (floatingPlayer != null) {
-            closeFloatingPlayer(true);
-            if (live) {
-                root.removeCallbacks(programmeTicker);
-                programmeTicker.run();
-                showChannelBanner();
-            }
-        }
-    }
-
     @Override public void onWindowFocusChanged(boolean focused) {
         super.onWindowFocusChanged(focused);
         if (focused && root != null && openFloatingWhenReady) root.post(this::maybeOpenFloatingPlayer);
@@ -585,36 +584,24 @@ public final class PlayerActivity extends ScaledActivity {
     }
 
     private void openFloatingPlayer() {
-        FloatingPlayer window = new FloatingPlayer(this, player, store.playbackTransparency(), () -> {
-            Intent restore = new Intent(this, PlayerActivity.class).addFlags(Intent.FLAG_ACTIVITY_REORDER_TO_FRONT);
-            startActivity(restore);
-        }, () -> {
-            closeFloatingPlayer(false);
-            finish();
-        });
+        Intent restore = new Intent(this, PlayerActivity.class).putExtras(getIntent())
+                .putExtra("floating_tried_hls", triedHls)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+        FloatingPlayer window = null;
         try {
+            window = new FloatingPlayer(this, player, store.playbackTransparency(), restore);
             window.open(surface);
         } catch (WindowManager.BadTokenException | SecurityException unavailable) {
-            window.close(surface);
+            if (window != null) window.detach(surface);
             if (supportsNativePip()) enterNativePip();
             else Toast.makeText(this, "Не удалось открыть плавающее окно.", Toast.LENGTH_SHORT).show();
             return;
         }
-        floatingPlayer = window;
-        startPipSession();
-        surface.hideController();
-        if (!moveTaskToBack(true)) closeFloatingPlayer(true);
-        updateOverlay();
-    }
-
-    private void closeFloatingPlayer(boolean restoreVideo) {
-        if (floatingPlayer == null) return;
-        FloatingPlayer window = floatingPlayer;
-        floatingPlayer = null;
-        releasePipSession();
-        window.close(restoreVideo ? surface : null);
-        if (restoreVideo) updateOverlay();
-        else releasePlayer();
+        player.removeListener(playerListener);
+        playerListener = null;
+        player = null;
+        if (isTaskRoot()) startActivity(new Intent(this, MainActivity.class));
+        finish();
     }
 
     private void enterNativePip() {
@@ -680,49 +667,12 @@ public final class PlayerActivity extends ScaledActivity {
     }
 
     private void startPipSession() {
-        if (pipSession == null) {
-            pipSession = new MediaSession(this, "EfirPiP");
-            pipSession.setCallback(new MediaSession.Callback() {
-                @Override public void onPlay() { if (player != null) player.play(); }
-                @Override public void onPause() { if (player != null) player.pause(); }
-                @Override public void onSeekTo(long position) {
-                    if (player != null && player.isCurrentMediaItemSeekable()) player.seekTo(position);
-                }
-                @Override public void onRewind() {
-                    if (player != null && player.isCurrentMediaItemSeekable()) player.seekBack();
-                }
-                @Override public void onFastForward() {
-                    if (player != null && player.isCurrentMediaItemSeekable()) player.seekForward();
-                }
-            });
-            long duration = player == null ? C.TIME_UNSET : player.getDuration();
-            if (duration > 0) {
-                pipSession.setMetadata(new MediaMetadata.Builder().putLong(MediaMetadata.METADATA_KEY_DURATION, duration).build());
-            }
-        }
-        updatePipPlayback();
-        pipSession.setActive(true);
-    }
-
-    private void updatePipPlayback() {
-        if (pipSession == null || player == null) return;
-        long actions = PlaybackState.ACTION_PLAY | PlaybackState.ACTION_PAUSE | PlaybackState.ACTION_PLAY_PAUSE;
-        if (player.isCurrentMediaItemSeekable()) {
-            actions |= PlaybackState.ACTION_SEEK_TO | PlaybackState.ACTION_REWIND | PlaybackState.ACTION_FAST_FORWARD;
-        }
-        int state = PlaybackState.STATE_PAUSED;
-        if (player.isPlaying()) state = PlaybackState.STATE_PLAYING;
-        else if (player.getPlayWhenReady() && player.getPlaybackState() == Player.STATE_BUFFERING) {
-            state = PlaybackState.STATE_BUFFERING;
-        }
-        pipSession.setPlaybackState(new PlaybackState.Builder().setActions(actions)
-                .setState(state, player.getCurrentPosition(), player.isPlaying() ? player.getPlaybackParameters().speed : 0f)
-                .build());
+        if (pipSession == null && player != null) pipSession = new PipSession(this, player);
     }
 
     private void releasePipSession() {
         if (pipSession == null) return;
-        pipSession.release();
+        pipSession.close();
         pipSession = null;
     }
 
@@ -970,7 +920,6 @@ public final class PlayerActivity extends ScaledActivity {
     }
 
     @Override protected void onDestroy() {
-        closeFloatingPlayer(false);
         releasePipSession();
         catalogWorker.shutdownNow();
         if (channelLogos != null) channelLogos.close();

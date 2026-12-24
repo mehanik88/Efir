@@ -2801,6 +2801,7 @@ public class MainActivity extends ScaledActivity {
         Store.Source active = store.source();
         if (active == null || !active.file.equals(loaded.source.file)) return;
         startupPlaybackPending = false;
+        if (FloatingPlayer.isActive()) return;
         Playlist.Entry last = store.lastChannel(loaded);
         if (last != null) play(last, loaded);
     }

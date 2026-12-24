@@ -1,12 +1,16 @@
 package ru.mehanik88.efir;
 
+import android.app.Activity;
+import android.content.ActivityNotFoundException;
 import android.content.Context;
+import android.content.Intent;
 import android.content.res.Configuration;
 import android.graphics.Color;
 import android.graphics.Insets;
 import android.graphics.PixelFormat;
 import android.graphics.Rect;
 import android.os.Build;
+import android.view.ContextThemeWrapper;
 import android.view.Gravity;
 import android.view.MotionEvent;
 import android.view.View;
@@ -15,11 +19,13 @@ import android.view.WindowInsets;
 import android.view.WindowManager;
 import android.view.WindowMetrics;
 import android.widget.FrameLayout;
+import android.widget.Toast;
 
 import androidx.annotation.OptIn;
 import androidx.media3.common.Player;
 import androidx.media3.common.VideoSize;
 import androidx.media3.common.util.UnstableApi;
+import androidx.media3.exoplayer.ExoPlayer;
 import androidx.media3.ui.AspectRatioFrameLayout;
 import androidx.media3.ui.PlayerView;
 
@@ -27,6 +33,8 @@ import static ru.mehanik88.efir.Ui.*;
 
 @OptIn(markerClass = UnstableApi.class)
 final class FloatingPlayer {
+    static final String RESTORE_ID = "floating_player_id";
+    private static long nextId;
     private static final long CONTROLS_TIMEOUT_MS = 5_000L;
     private static FloatingPlayer active;
 
@@ -34,22 +42,37 @@ final class FloatingPlayer {
     private final WindowManager.LayoutParams window;
     private final FrameLayout frame, controls;
     private final PlayerView video;
-    private final Player player;
+    private final ExoPlayer player;
+    private final long id = ++nextId;
+    private final Intent restore;
+    private PipSession mediaSession;
+    private final Player.Listener listener = new Player.Listener() {
+        @Override public void onEvents(Player changed, Player.Events events) { updatePlayback(); }
+        @Override public void onVideoSizeChanged(VideoSize size) { updateAspect(size); }
+    };
     private final View toggle, playIcon, pauseIcon;
     private final int button, margin, controlsBackgroundAlpha;
-    private final Runnable dismiss, hideControls;
+    private final Runnable hideControls;
     private int availableWidth, availableHeight;
     private int preferredWidth;
     private double ratio;
     private boolean shown;
 
-    FloatingPlayer(Context context, Player player, int transparency, Runnable expand, Runnable dismiss) {
+    FloatingPlayer(Activity activity, ExoPlayer player, int transparency, Intent restore) {
         this.player = player;
-        this.dismiss = dismiss;
+        this.restore = restore.putExtra(RESTORE_ID, id);
+        // Keep the overlay tied to the display rather than to the playback activity.
+        Context display = activity.getApplicationContext().createDisplayContext(activity.getWindowManager().getDefaultDisplay());
+        Context windowContext = Build.VERSION.SDK_INT >= 30
+                ? display.createWindowContext(WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY, null) : display;
+        manager = windowContext.getSystemService(WindowManager.class);
+        ContextThemeWrapper context = new ContextThemeWrapper(windowContext, day(activity) ? R.style.AppThemeDay : R.style.AppTheme);
+        Configuration density = new Configuration();
+        density.densityDpi = activity.getResources().getDisplayMetrics().densityDpi;
+        context.applyOverrideConfiguration(density);
         button = dp(context, 44);
         margin = dp(context, 6);
         controlsBackgroundAlpha = Math.round(255 * (100 - transparency) / 100f);
-        manager = context.getSystemService(WindowManager.class);
         window = new WindowManager.LayoutParams(0, 0, WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
                 WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE | WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON,
                 PixelFormat.OPAQUE);
@@ -96,8 +119,8 @@ final class FloatingPlayer {
             else player.play();
         });
         controls.addView(toggle, control(Gravity.TOP | Gravity.LEFT));
-        controls.addView(button(context, "expand", "Вернуться в плеер", expand), control(Gravity.BOTTOM | Gravity.LEFT));
-        controls.addView(button(context, "close", "Закрыть мини-плеер", dismiss), control(Gravity.TOP | Gravity.RIGHT));
+        controls.addView(button(context, "expand", "Вернуться в плеер", this::expand), control(Gravity.BOTTOM | Gravity.LEFT));
+        controls.addView(button(context, "close", "Закрыть мини-плеер", this::dismiss), control(Gravity.TOP | Gravity.RIGHT));
         View resize = button(context, "resize", "Изменить размер мини-плеера", this::changeSize);
         resize.setOnTouchListener(new Drag(true, context));
         controls.addView(resize, control(Gravity.BOTTOM | Gravity.RIGHT));
@@ -138,8 +161,30 @@ final class FloatingPlayer {
         }
     }
 
+    static boolean isActive() { return active != null; }
+
     static void dismissActive() {
-        if (active != null) active.dismiss.run();
+        if (active != null) active.dismiss();
+    }
+
+    static ExoPlayer takeActive(long id, PlayerView target) {
+        FloatingPlayer window = active;
+        if (window == null || window.id != id) return null;
+        window.detach(target);
+        return window.player;
+    }
+
+    private void expand() {
+        try {
+            frame.getContext().startActivity(restore);
+        } catch (ActivityNotFoundException | SecurityException unavailable) {
+            Toast.makeText(frame.getContext(), "Не удалось открыть плеер.", Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    private void dismiss() {
+        detach(null);
+        player.release();
     }
 
     void open(PlayerView regularVideo) {
@@ -152,27 +197,33 @@ final class FloatingPlayer {
         shown = true;
         active = this;
         PlayerView.switchTargetView(player, regularVideo, video);
+        player.addListener(listener);
+        mediaSession = new PipSession(frame.getContext(), player);
         showControls();
     }
 
-    void close(PlayerView restore) {
-        frame.removeCallbacks(hideControls);
+    void detach(PlayerView target) {
+        if (!shown) return;
+        shown = false;
         if (active == this) active = null;
-        PlayerView.switchTargetView(player, video, restore);
-        if (shown) {
-            shown = false;
-            manager.removeViewImmediate(frame);
+        frame.removeCallbacks(hideControls);
+        player.removeListener(listener);
+        if (mediaSession != null) {
+            mediaSession.close();
+            mediaSession = null;
         }
+        PlayerView.switchTargetView(player, video, target);
+        manager.removeViewImmediate(frame);
     }
 
-    void updatePlayback() {
+    private void updatePlayback() {
         boolean playing = player.getPlayWhenReady();
         playIcon.setVisibility(playing ? View.GONE : View.VISIBLE);
         pauseIcon.setVisibility(playing ? View.VISIBLE : View.GONE);
         toggle.setContentDescription(playing ? "Пауза" : "Воспроизвести");
     }
 
-    void updateAspect(VideoSize size) {
+    private void updateAspect(VideoSize size) {
         if (size.width <= 0 || size.height <= 0) return;
         ratio = aspect(size);
         updateBounds();
