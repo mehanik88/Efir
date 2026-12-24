@@ -277,14 +277,9 @@ final class Ui {
                 canvas.drawLine(15, 6, 15, 18, paint);
                 break;
             case "resize":
-                canvas.drawCircle(12, 12, 7, paint);
-                canvas.drawCircle(12, 12, 2.6f, paint);
-                for (int i = 0; i < 8; i++) {
-                    canvas.save();
-                    canvas.rotate(i * 45, 12, 12);
-                    canvas.drawLine(12, 2, 12, 5, paint);
-                    canvas.restore();
-                }
+                path(canvas, paint, 4, 4, 20, 20);
+                path(canvas, paint, 4, 10, 4, 4, 10, 4);
+                path(canvas, paint, 14, 20, 20, 20, 20, 14);
                 break;
             case "scale":
                 canvas.drawRoundRect(2.5f, 4.5f, 21.5f, 19.5f, 2, 2, paint);

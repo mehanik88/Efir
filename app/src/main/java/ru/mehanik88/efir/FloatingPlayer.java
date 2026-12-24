@@ -100,8 +100,8 @@ final class FloatingPlayer {
         video.setArtworkDisplayMode(PlayerView.ARTWORK_DISPLAY_MODE_OFF);
         if (video.getSubtitleView() != null) video.getSubtitleView().setVisibility(View.GONE);
         frame.addView(video, MATCH, MATCH);
-        video.setContentDescription("Показать кнопки мини-плеера");
-        video.setOnClickListener(v -> showControls());
+        video.setContentDescription("Показать или скрыть кнопки мини-плеера");
+        video.setOnClickListener(v -> toggleControls());
         video.setOnTouchListener(new Drag(false, context));
 
         controls = new FrameLayout(context);
@@ -147,6 +147,15 @@ final class FloatingPlayer {
             scheduleControlsHide();
         });
         view.getBackground().mutate().setAlpha(controlsBackgroundAlpha);
+    }
+
+    private void toggleControls() {
+        if (controls.getVisibility() == View.VISIBLE) {
+            frame.removeCallbacks(hideControls);
+            hideControls.run();
+        } else {
+            showControls();
+        }
     }
 
     private void showControls() {
@@ -279,14 +288,14 @@ final class FloatingPlayer {
     }
 
     private final class Drag implements View.OnTouchListener {
-        private final boolean resize;
+        private final boolean resizeButton;
         private final int slop;
         private float startX, startY;
         private int left, top, width;
-        private boolean moved;
+        private boolean moved, resizing;
 
-        Drag(boolean resize, Context context) {
-            this.resize = resize;
+        Drag(boolean resizeButton, Context context) {
+            this.resizeButton = resizeButton;
             slop = ViewConfiguration.get(context).getScaledTouchSlop();
         }
 
@@ -299,13 +308,16 @@ final class FloatingPlayer {
                     top = window.y;
                     width = window.width;
                     moved = false;
+                    // The video receives corner gestures when the resize button is hidden.
+                    resizing = resizeButton || (event.getX() >= view.getWidth() - button - margin
+                            && event.getY() >= view.getHeight() - button - margin);
                     return true;
                 case MotionEvent.ACTION_MOVE:
                     float dx = event.getRawX() - startX;
                     float dy = event.getRawY() - startY;
                     moved |= Math.hypot(dx, dy) >= slop;
                     if (moved) {
-                        if (resize) {
+                        if (resizing) {
                             double slope = 1 / ratio;
                             int next = width + (int) Math.round((dx + dy * slope) / (1 + slope * slope));
                             setBounds(next, left, top);
