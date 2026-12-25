@@ -68,6 +68,12 @@ final class PlaybackRecovery implements Player.Listener {
         update();
     }
 
+    @Override public void onPlayerError(PlaybackException error) {
+        Throwable cause = error.getCause();
+        Diagnostics.log(app, "playback_error", "code=" + error.errorCode + " http=" + httpStatus(error)
+                + " retryable=" + isRetryable(error) + " cause=" + (cause == null ? "none" : cause.getClass().getSimpleName()));
+    }
+
     @Override public void onEvents(Player changed, Player.Events events) { update(); }
 
     @Override public void onPositionDiscontinuity(Player.PositionInfo oldPosition, Player.PositionInfo newPosition, int reason) {
@@ -114,7 +120,8 @@ final class PlaybackRecovery implements Player.Listener {
         PlaybackException error = player.getPlayerError();
         long now = SystemClock.elapsedRealtime();
         // A connected Wi-Fi/VPN route can be unusable for the stream.
-        boolean waiting = watching && (shouldRetry() || state == Player.STATE_BUFFERING && !seeking);
+        boolean waiting = watching && (error != null || state == Player.STATE_BUFFERING && !seeking
+                && (readyBefore || waitingSince >= 0));
         if (!waiting) waitingSince = -1;
         else if (waitingSince < 0) waitingSince = now;
 
@@ -123,13 +130,11 @@ final class PlaybackRecovery implements Player.Listener {
             long remaining = NOTICE_DELAY_MS - (now - lostSince);
             if (remaining <= 0) {
                 if (offlineSince >= 0) panel.showOffline();
+                else if (error != null && !isRetryable(error)) panel.showStopped();
                 else panel.showSourcePending();
                 return;
             }
             handler.postDelayed(offlineNotice, remaining);
-        } else if (offlineSince < 0 && error != null && !isRetryable(error)) {
-            panel.showError(error);
-            return;
         }
         panel.setVisibility(View.GONE);
     }
@@ -144,7 +149,9 @@ final class PlaybackRecovery implements Player.Listener {
         cancelRetry();
         if (!shouldRetry()) return;
         retryCount = Math.min(retryCount + 1, 4);
-        if (player.getPlayerError().errorCode == PlaybackException.ERROR_CODE_BEHIND_LIVE_WINDOW) {
+        int code = player.getPlayerError().errorCode;
+        Diagnostics.log(app, "playback_retry", "code=" + code + " backoff_level=" + retryCount);
+        if (code == PlaybackException.ERROR_CODE_BEHIND_LIVE_WINDOW) {
             player.seekToDefaultPosition();
         }
         player.prepare();
@@ -155,6 +162,12 @@ final class PlaybackRecovery implements Player.Listener {
         retryScheduled = false;
     }
 
+    private static int httpStatus(PlaybackException error) {
+        Throwable cause = error.getCause();
+        return cause instanceof HttpDataSource.InvalidResponseCodeException
+                ? ((HttpDataSource.InvalidResponseCodeException) cause).responseCode : 0;
+    }
+
     private static boolean isRetryable(PlaybackException error) {
         switch (error.errorCode) {
             case PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED:
@@ -163,12 +176,8 @@ final class PlaybackRecovery implements Player.Listener {
             case PlaybackException.ERROR_CODE_BEHIND_LIVE_WINDOW:
                 return true;
             case PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS:
-                Throwable cause = error.getCause();
-                if (cause instanceof HttpDataSource.InvalidResponseCodeException) {
-                    int status = ((HttpDataSource.InvalidResponseCodeException) cause).responseCode;
-                    return status == 404 || status == 408 || status == 410 || status == 429 || status >= 500;
-                }
-                return false;
+                int status = httpStatus(error);
+                return status == 404 || status == 408 || status == 410 || status == 429 || status >= 500;
             default:
                 return false;
         }

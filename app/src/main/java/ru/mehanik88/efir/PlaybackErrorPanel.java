@@ -7,8 +7,6 @@ import android.view.View;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 
-import androidx.media3.common.PlaybackException;
-
 import static ru.mehanik88.efir.Ui.*;
 
 final class PlaybackErrorPanel extends LinearLayout {
@@ -53,17 +51,15 @@ final class PlaybackErrorPanel extends LinearLayout {
     }
 
     void showSourcePending() {
-        showMessage("Ожидаем данные от IPTV-источника.");
+        showMessage("Восстанавливаем воспроизведение…");
     }
 
     void showOffline() {
         showMessage("Нет подключения к сети.");
     }
 
-    void showError(PlaybackException error) {
-        showMessage(error.errorCode == PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS
-                ? "Сервер отклонил запрос на воспроизведение."
-                : "Не удалось воспроизвести поток. Проверьте соединение и попробуйте снова.");
+    void showStopped() {
+        showMessage("Воспроизведение остановлено.");
     }
 
     private void showMessage(String text) {
