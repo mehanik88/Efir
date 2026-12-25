@@ -75,6 +75,7 @@ public final class PlayerActivity extends ScaledActivity {
     private boolean pipVideoOnly, openFloatingWhenReady;
     private Player.Listener playerListener;
     private PipSession pipSession;
+    private PlaybackRecovery recovery;
     private FrameLayout root;
     private LinearLayout header, footer, fullControls;
     private PlaybackErrorPanel errorPanel;
@@ -391,14 +392,13 @@ public final class PlayerActivity extends ScaledActivity {
                     triedHls = true;
                     mimeType = MimeTypes.APPLICATION_M3U8;
                     prepare();
-                    return;
                 }
-                showPlaybackError(error);
             }
         };
         player.addListener(playerListener);
+        recovery = new PlaybackRecovery(this, player, errorPanel);
+        recovery.setPanelEnabled(!pipVideoOnly);
         if (floatingId == 0) prepare();
-        else if (player.getPlayerError() != null) showPlaybackError(player.getPlayerError());
         if (pipVideoOnly) startPipSession();
         if (live) {
             programmeTicker.run();
@@ -408,11 +408,6 @@ public final class PlayerActivity extends ScaledActivity {
 
     static boolean shouldRetryAsHls(String mimeType, boolean triedHls, PlaybackException error) {
         return mimeType == null && !triedHls && error.errorCode == PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED;
-    }
-
-    private void showPlaybackError(PlaybackException error) {
-        errorPanel.showError(error);
-        if (pipVideoOnly) errorPanel.setVisibility(View.GONE);
     }
 
     private void prepare() {
@@ -454,7 +449,14 @@ public final class PlayerActivity extends ScaledActivity {
         super.onStop();
     }
 
+    private void stopRecovery() {
+        if (recovery == null) return;
+        recovery.close();
+        recovery = null;
+    }
+
     private void releasePlayer() {
+        stopRecovery();
         if (player != null) {
             Diagnostics.log(this, "player_stop", "menu_open=" + menuOpen);
             position = player.getCurrentPosition();
@@ -592,6 +594,7 @@ public final class PlayerActivity extends ScaledActivity {
             else Toast.makeText(this, "Не удалось открыть плавающее окно.", Toast.LENGTH_SHORT).show();
             return;
         }
+        stopRecovery();
         player.removeListener(playerListener);
         playerListener = null;
         player = null;
@@ -636,6 +639,7 @@ public final class PlayerActivity extends ScaledActivity {
 
     private void applyPipUi(boolean inPip) {
         pipVideoOnly = inPip;
+        if (recovery != null) recovery.setPanelEnabled(!inPip);
         remoteKey = KeyEvent.KEYCODE_UNKNOWN;
         if (inPip) {
             bannerRequested = false;
@@ -646,7 +650,6 @@ public final class PlayerActivity extends ScaledActivity {
             startPipSession();
         } else {
             releasePipSession();
-            errorPanel.setVisibility(player != null && player.getPlayerError() != null ? View.VISIBLE : View.GONE);
         }
         surface.setUseController(!inPip);
         surface.setShowBuffering(inPip ? PlayerView.SHOW_BUFFERING_NEVER : PlayerView.SHOW_BUFFERING_WHEN_PLAYING);

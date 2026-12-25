@@ -37,10 +37,18 @@ final class PlaybackErrorPanel extends LinearLayout {
         setVisibility(GONE);
     }
 
+    void showOffline() {
+        showMessage("Нет подключения к сети.");
+    }
+
     void showError(PlaybackException error) {
-        message.setText(error.errorCode == PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS
+        showMessage(error.errorCode == PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS
                 ? "Сервер отклонил запрос на воспроизведение."
                 : "Не удалось воспроизвести поток. Проверьте соединение и попробуйте снова.");
+    }
+
+    private void showMessage(String text) {
+        if (!TextUtils.equals(message.getText(), text)) message.setText(text);
         setVisibility(VISIBLE);
     }
 }

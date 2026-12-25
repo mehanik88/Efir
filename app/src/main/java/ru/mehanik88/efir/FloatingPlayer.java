@@ -51,6 +51,7 @@ final class FloatingPlayer {
     private final long id = ++nextId;
     private final Intent restore;
     private PipSession mediaSession;
+    private PlaybackRecovery recovery;
     private final Player.Listener listener = new Player.Listener() {
         @Override public void onEvents(Player changed, Player.Events events) { updatePlayback(); }
         @Override public void onVideoSizeChanged(VideoSize size) { updateAspect(size); }
@@ -229,6 +230,7 @@ final class FloatingPlayer {
         PlayerView.switchTargetView(player, regularVideo, video);
         player.addListener(listener);
         mediaSession = new PipSession(frame.getContext(), player);
+        recovery = new PlaybackRecovery(frame.getContext(), player, errorPanel);
         showControls();
     }
 
@@ -238,6 +240,10 @@ final class FloatingPlayer {
         if (active == this) active = null;
         frame.removeCallbacks(hideControls);
         player.removeListener(listener);
+        if (recovery != null) {
+            recovery.close();
+            recovery = null;
+        }
         if (mediaSession != null) {
             mediaSession.close();
             mediaSession = null;
@@ -263,8 +269,6 @@ final class FloatingPlayer {
     }
 
     private void updatePlayback() {
-        if (player.getPlayerError() == null) errorPanel.setVisibility(View.GONE);
-        else if (errorPanel.getVisibility() != View.VISIBLE) errorPanel.showError(player.getPlayerError());
         boolean playing = player.getPlayWhenReady();
         playIcon.setVisibility(playing ? View.GONE : View.VISIBLE);
         pauseIcon.setVisibility(playing ? View.VISIBLE : View.GONE);
