@@ -3,20 +3,25 @@ package ru.mehanik88.efir;
 import android.content.Context;
 import android.net.ConnectivityManager;
 import android.net.Network;
+import android.net.NetworkCapabilities;
 import android.os.Handler;
 import android.os.SystemClock;
 import android.view.View;
 
 import androidx.annotation.OptIn;
+import androidx.media3.common.MediaItem;
 import androidx.media3.common.PlaybackException;
 import androidx.media3.common.Player;
 import androidx.media3.common.util.UnstableApi;
 import androidx.media3.datasource.HttpDataSource;
 
+import java.util.Objects;
+
 @OptIn(markerClass = UnstableApi.class)
 final class PlaybackRecovery implements Player.Listener {
-    private static final long OFFLINE_NOTICE_DELAY_MS = 3_000;
+    private static final long NOTICE_DELAY_MS = 3_000;
 
+    private final Context app;
     private final Player player;
     private final PlaybackErrorPanel panel;
     private final ConnectivityManager connectivity;
@@ -26,17 +31,22 @@ final class PlaybackRecovery implements Player.Listener {
     private final ConnectivityManager.NetworkCallback networkCallback = new ConnectivityManager.NetworkCallback() {
         @Override public void onAvailable(Network network) { handler.post(PlaybackRecovery.this::refreshNetwork); }
         @Override public void onLost(Network network) { handler.post(PlaybackRecovery.this::refreshNetwork); }
+        @Override public void onCapabilitiesChanged(Network network, NetworkCapabilities capabilities) {
+            handler.post(PlaybackRecovery.this::refreshNetwork);
+        }
     };
 
-    private boolean closed, panelEnabled = true, retryScheduled;
-    private long offlineSince = -1;
+    private boolean closed, retryScheduled, readyBefore, seeking, networkValidated;
+    private long offlineSince = -1, waitingSince = -1;
+    private MediaItem item;
     private int retryCount;
 
     PlaybackRecovery(Context context, Player player, PlaybackErrorPanel panel) {
+        app = context.getApplicationContext();
         this.player = player;
         this.panel = panel;
         handler = new Handler(player.getApplicationLooper());
-        connectivity = context.getApplicationContext().getSystemService(ConnectivityManager.class);
+        connectivity = app.getSystemService(ConnectivityManager.class);
         connectivity.registerDefaultNetworkCallback(networkCallback, handler);
         player.addListener(this);
         refreshNetwork();
@@ -45,18 +55,25 @@ final class PlaybackRecovery implements Player.Listener {
     private void refreshNetwork() {
         if (closed) return;
         boolean wasOffline = offlineSince >= 0;
-        // A default network can still reach a local IPTV server without validated Internet.
-        if (connectivity.getActiveNetwork() != null) offlineSince = -1;
+        boolean wasValidated = networkValidated;
+        Network network = connectivity.getActiveNetwork();
+        NetworkCapabilities capabilities = network == null ? null : connectivity.getNetworkCapabilities(network);
+        networkValidated = capabilities != null && capabilities.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED);
+        if (network != null) offlineSince = -1;
         else if (!wasOffline) offlineSince = SystemClock.elapsedRealtime();
-        if (wasOffline && offlineSince < 0 && shouldRetry()) retryPlayback();
+        if (wasOffline != (offlineSince >= 0) || wasValidated != networkValidated) {
+            Diagnostics.log(app, "playback_network", "connected=" + (network != null) + " validated=" + networkValidated);
+        }
+        if ((wasOffline && network != null || !wasValidated && networkValidated) && shouldRetry()) retryPlayback();
         update();
     }
 
     @Override public void onEvents(Player changed, Player.Events events) { update(); }
 
-    void setPanelEnabled(boolean enabled) {
-        panelEnabled = enabled;
-        update();
+    @Override public void onPositionDiscontinuity(Player.PositionInfo oldPosition, Player.PositionInfo newPosition, int reason) {
+        if (reason == Player.DISCONTINUITY_REASON_SEEK && readyBefore) {
+            seeking = true;
+        }
     }
 
     void close() {
@@ -81,17 +98,36 @@ final class PlaybackRecovery implements Player.Listener {
         }
 
         handler.removeCallbacks(offlineNotice);
-        boolean watching = player.getPlayWhenReady() && player.getCurrentMediaItem() != null
-                && player.getPlaybackState() != Player.STATE_ENDED;
+        MediaItem current = player.getCurrentMediaItem();
+        if (!Objects.equals(item, current)) {
+            item = current;
+            readyBefore = false;
+            seeking = false;
+            waitingSince = -1;
+        }
+        int state = player.getPlaybackState();
+        if (state == Player.STATE_READY) {
+            readyBefore = true;
+            seeking = false;
+        }
+        boolean watching = player.getPlayWhenReady() && current != null && state != Player.STATE_ENDED;
         PlaybackException error = player.getPlayerError();
-        if (panelEnabled && watching && offlineSince >= 0) {
-            long remaining = OFFLINE_NOTICE_DELAY_MS - (SystemClock.elapsedRealtime() - offlineSince);
+        long now = SystemClock.elapsedRealtime();
+        // A connected Wi-Fi/VPN route can be unusable for the stream.
+        boolean waiting = watching && (shouldRetry() || state == Player.STATE_BUFFERING && !seeking);
+        if (!waiting) waitingSince = -1;
+        else if (waitingSince < 0) waitingSince = now;
+
+        long lostSince = watching && offlineSince >= 0 ? offlineSince : waitingSince;
+        if (lostSince >= 0) {
+            long remaining = NOTICE_DELAY_MS - (now - lostSince);
             if (remaining <= 0) {
-                panel.showOffline();
+                if (offlineSince >= 0) panel.showOffline();
+                else panel.showSourcePending();
                 return;
             }
             handler.postDelayed(offlineNotice, remaining);
-        } else if (panelEnabled && offlineSince < 0 && error != null && !isRetryable(error)) {
+        } else if (offlineSince < 0 && error != null && !isRetryable(error)) {
             panel.showError(error);
             return;
         }

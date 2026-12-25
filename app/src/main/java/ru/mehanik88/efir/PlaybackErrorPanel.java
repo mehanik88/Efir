@@ -3,6 +3,7 @@ package ru.mehanik88.efir;
 import android.content.Context;
 import android.text.TextUtils;
 import android.view.Gravity;
+import android.view.View;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 
@@ -11,7 +12,8 @@ import androidx.media3.common.PlaybackException;
 import static ru.mehanik88.efir.Ui.*;
 
 final class PlaybackErrorPanel extends LinearLayout {
-    private final TextView message;
+    private final TextView message, button;
+    private final View buttonGap;
 
     PlaybackErrorPanel(Context context, boolean compact, Runnable retry) {
         super(context);
@@ -28,13 +30,30 @@ final class PlaybackErrorPanel extends LinearLayout {
             message.setEllipsize(TextUtils.TruncateAt.END);
         }
         addView(message, MATCH, WRAP);
-        gap(this, compact ? 4 : 12);
-        TextView button = text(context, "Повторить", 14, DARK_MINT, 700);
+        buttonGap = new View(context);
+        addView(buttonGap, MATCH, dp(context, compact ? 4 : 12));
+        button = text(context, "Повторить", 14, DARK_MINT, 700);
         button.setGravity(Gravity.CENTER);
         padding(button, 14, compact ? 0 : 10, 14, compact ? 0 : 10);
         click(button, MINT, 11, 0, retry);
         addView(button, WRAP, dp(context, compact ? 36 : 44));
         setVisibility(GONE);
+    }
+
+    void setVideoOnly(boolean videoOnly) {
+        int visibility = videoOnly ? GONE : VISIBLE;
+        buttonGap.setVisibility(visibility);
+        button.setVisibility(visibility);
+        message.setTextSize(videoOnly ? 12 : 15);
+        message.setMaxLines(videoOnly ? 3 : Integer.MAX_VALUE);
+        message.setEllipsize(videoOnly ? TextUtils.TruncateAt.END : null);
+        int inset = videoOnly ? 6 : 16;
+        int verticalInset = videoOnly ? 4 : 17;
+        padding(this, inset, verticalInset, inset, verticalInset);
+    }
+
+    void showSourcePending() {
+        showMessage("Ожидаем данные от IPTV-источника.");
     }
 
     void showOffline() {

@@ -397,7 +397,6 @@ public final class PlayerActivity extends ScaledActivity {
         };
         player.addListener(playerListener);
         recovery = new PlaybackRecovery(this, player, errorPanel);
-        recovery.setPanelEnabled(!pipVideoOnly);
         if (floatingId == 0) prepare();
         if (pipVideoOnly) startPipSession();
         if (live) {
@@ -639,13 +638,12 @@ public final class PlayerActivity extends ScaledActivity {
 
     private void applyPipUi(boolean inPip) {
         pipVideoOnly = inPip;
-        if (recovery != null) recovery.setPanelEnabled(!inPip);
+        errorPanel.setVideoOnly(inPip);
         remoteKey = KeyEvent.KEYCODE_UNKNOWN;
         if (inPip) {
             bannerRequested = false;
             header.setVisibility(View.GONE);
             footer.setVisibility(View.GONE);
-            errorPanel.setVisibility(View.GONE);
             surface.hideController();
             startPipSession();
         } else {
